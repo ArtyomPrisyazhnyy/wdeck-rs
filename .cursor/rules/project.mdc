@@ -1,0 +1,6 @@
+---
+description: Project rules for wdeck-rs (see AGENTS.md)
+alwaysApply: true
+---
+
+Follow the project rules in the repository root file [AGENTS.md](../../AGENTS.md). It is the single source of truth; read it before making changes.

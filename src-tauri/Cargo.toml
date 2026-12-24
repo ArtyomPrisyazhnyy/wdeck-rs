@@ -5,11 +5,15 @@ edition = "2024"
 description = "Cross-platform (Windows + macOS) host application for the Wdeck DIY ESP32 macropad"
 publish = false
 
+[lib]
+name = "wdeck_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
 [dependencies]
-gpui = "0.3.0"
-# gpui 0.3 split the platform backends out of the gpui crate; gpui_platform::application()
-# replaces the old Application::new().
-gpui_platform = "0.3.0"
+tauri = { version = "2", features = [] }
 serialport = "4.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
