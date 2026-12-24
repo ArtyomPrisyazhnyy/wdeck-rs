@@ -3,42 +3,44 @@
 //! The web UI lives in `ui/`; this crate keeps the serial protocol
 //! (`protocol`), OS integration (`platform`) and the deck profile (`state`).
 
+mod actions;
 mod device;
+mod integrations;
 mod platform;
 mod protocol;
+mod runtime;
 mod state;
+mod transport;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::Engine;
 use tauri::{Manager, State};
 
 use device::{PortInfo, ProbeResult};
-use state::{AppState, KeyConfig, UiState};
+use runtime::{Host, HostSnapshot, SharedHost};
+use state::{
+    AppState, DeviceSettings, IntegrationsConfig, KeyConfig, ScriptEntry, UiState,
+};
 
-type SharedState = Mutex<AppState>;
-
-fn with_state<T>(
-    state: &State<'_, SharedState>,
-    f: impl FnOnce(&mut AppState) -> Result<T, String>,
+fn with_host<T>(
+    host: &State<'_, SharedHost>,
+    f: impl FnOnce(&mut Host) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let mut guard = host.lock().map_err(|_| "host lock poisoned".to_string())?;
     f(&mut guard)
 }
 
-fn save_and_snapshot(state: &mut AppState) -> Result<UiState, String> {
-    state.save().map_err(|e| e.to_string())?;
-    Ok(state.ui_state())
-}
-
 #[tauri::command]
-fn app_info(state: State<'_, SharedState>) -> Result<serde_json::Value, String> {
-    with_state(&state, |s| {
+fn app_info(host: State<'_, SharedHost>) -> Result<serde_json::Value, String> {
+    with_host(&host, |h| {
         Ok(serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
-            "platform": s.platform_name,
+            "platform": h.state.platform_name,
             "default_baud": protocol::DEFAULT_BAUD,
-            "manual_port": s.config.manual_port(),
+            "supported_bauds": protocol::SUPPORTED_BAUDS,
+            "manual_port": h.state.config.manual_port(),
         }))
     })
 }
@@ -66,20 +68,25 @@ async fn probe_port(port: String) -> ProbeResult {
 }
 
 #[tauri::command]
-fn get_state(state: State<'_, SharedState>) -> Result<UiState, String> {
-    with_state(&state, |s| Ok(s.ui_state()))
+fn get_state(host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| Ok(h.state.ui_state()))
 }
 
 #[tauri::command]
-fn select_key(index: Option<usize>, state: State<'_, SharedState>) -> Result<UiState, String> {
-    with_state(&state, |s| {
+fn get_snapshot(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| Ok(h.snapshot()))
+}
+
+#[tauri::command]
+fn select_key(index: Option<usize>, host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
         if let Some(i) = index {
             if i >= protocol::KEY_COUNT {
                 return Err(format!("key index {i} is out of range"));
             }
         }
-        s.selected_key = index;
-        Ok(s.ui_state())
+        h.state.selected_key = index;
+        Ok(h.state.ui_state())
     })
 }
 
@@ -89,33 +96,275 @@ fn update_key(
     index: usize,
     key: Option<KeyConfig>,
     page: Option<String>,
-    state: State<'_, SharedState>,
+    host: State<'_, SharedHost>,
 ) -> Result<UiState, String> {
-    with_state(&state, |s| {
-        let page = page.unwrap_or_else(|| s.current_page.clone());
-        s.config.set_key(&page, index, key).map_err(|e| e.to_string())?;
-        save_and_snapshot(s)
+    with_host(&host, |h| {
+        let page = page.unwrap_or_else(|| h.state.current_page.clone());
+        if let Some(ref key) = key {
+            if key.kind == "folder" {
+                let folder = key.folder_page();
+                h.state
+                    .config
+                    .ensure_folder_back(&folder)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        h.state
+            .config
+            .set_key(&page, index, key)
+            .map_err(|e| e.to_string())?;
+        h.state.save().map_err(|e| e.to_string())?;
+        let _ = h.render_deck();
+        Ok(h.state.ui_state())
     })
 }
 
 #[tauri::command]
-fn add_page(state: State<'_, SharedState>) -> Result<UiState, String> {
-    with_state(&state, |s| {
-        s.current_page = s.config.add_page();
-        s.selected_key = None;
-        save_and_snapshot(s)
+fn add_page(host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        h.state.current_page = h.state.config.add_page();
+        h.state.selected_key = None;
+        h.state.page_stack.clear();
+        h.state.save().map_err(|e| e.to_string())?;
+        let _ = h.render_deck();
+        Ok(h.state.ui_state())
     })
 }
 
 #[tauri::command]
-fn select_page(page: String, state: State<'_, SharedState>) -> Result<UiState, String> {
-    with_state(&state, |s| {
-        if !s.config.page_ids().contains(&page) {
+fn select_page(page: String, host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        if !h.state.config.page_ids().contains(&page) {
             return Err(format!("unknown page {page:?}"));
         }
-        s.current_page = page;
-        s.selected_key = None;
-        Ok(s.ui_state())
+        h.state.current_page = page;
+        h.state.selected_key = None;
+        let _ = h.render_deck();
+        Ok(h.state.ui_state())
+    })
+}
+
+#[tauri::command]
+fn rename_page(page: String, name: String, host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        h.state
+            .config
+            .rename_page(&page, &name)
+            .map_err(|e| e.to_string())?;
+        h.state.save().map_err(|e| e.to_string())?;
+        Ok(h.state.ui_state())
+    })
+}
+
+#[tauri::command]
+fn delete_page(page: String, host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        h.state
+            .config
+            .delete_page(&page)
+            .map_err(|e| e.to_string())?;
+        if h.state.current_page == page {
+            h.state.current_page = state::MAIN_PAGE.into();
+        }
+        h.state.save().map_err(|e| e.to_string())?;
+        let _ = h.render_deck();
+        Ok(h.state.ui_state())
+    })
+}
+
+#[tauri::command]
+fn connect_device(port: String, host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        let mut settings = h.state.config.settings();
+        settings.manual_port = port.clone();
+        h.state.config.set_settings(&settings);
+        h.state.save().map_err(|e| e.to_string())?;
+        h.connect(port)?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn disconnect_device(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.disconnect()?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn auto_connect(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.auto_connect()?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn device_status(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| Ok(h.snapshot()))
+}
+
+#[tauri::command]
+fn send_serial(line: String, host: State<'_, SharedHost>) -> Result<(), String> {
+    with_host(&host, |h| match line.trim() {
+        "RESET" => h.send_command(protocol::Command::Reset),
+        "TEST" => h.send_command(protocol::Command::Test),
+        "HW_INFO" => h.send_command(protocol::Command::HwInfo),
+        other => h.send_raw(other),
+    })
+}
+
+#[tauri::command]
+fn set_brightness(value: u8, host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.set_brightness(value)?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn save_settings(settings: DeviceSettings, host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.apply_settings(settings)?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn start_calibration(host: State<'_, SharedHost>) -> Result<(), String> {
+    with_host(&host, |h| h.send_command(protocol::Command::Calib))
+}
+
+#[tauri::command]
+fn cancel_calibration(host: State<'_, SharedHost>) -> Result<(), String> {
+    with_host(&host, |h| h.send_command(protocol::Command::CalibCancel))
+}
+
+#[tauri::command]
+fn resend_images(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.resend_images()?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn trigger_key(index: u8, host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        if usize::from(index) >= protocol::KEY_COUNT {
+            return Err("key index out of range".into());
+        }
+        h.trigger_ui_key(index);
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn save_key_image(
+    index: usize,
+    filename: String,
+    data_base64: String,
+    slot: Option<String>,
+    host: State<'_, SharedHost>,
+) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64.trim())
+            .map_err(|e| format!("invalid image data: {e}"))?;
+        let path = h.store_upload(&filename, &bytes)?;
+        let page = h.state.current_page.clone();
+        let mut key = h
+            .state
+            .config
+            .key(&page, index)
+            .ok_or_else(|| "select a key before uploading a picture".to_string())?;
+        let field = if slot.as_deref() == Some("b") {
+            "image_b"
+        } else {
+            "image"
+        };
+        key.extra
+            .insert(field.into(), serde_json::Value::String(path));
+        h.state
+            .config
+            .set_key(&page, index, Some(key))
+            .map_err(|e| e.to_string())?;
+        h.state.save().map_err(|e| e.to_string())?;
+        let _ = h.resend_images();
+        Ok(h.state.ui_state())
+    })
+}
+
+#[tauri::command]
+fn export_layout(host: State<'_, SharedHost>) -> Result<String, String> {
+    with_host(&host, |h| h.state.export_layout().map_err(|e| e.to_string()))
+}
+
+#[tauri::command]
+fn import_layout(text: String, host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        h.state.import_layout(&text).map_err(|e| e.to_string())?;
+        h.reload_integrations();
+        let _ = h.render_deck();
+        Ok(h.state.ui_state())
+    })
+}
+
+#[tauri::command]
+fn save_integrations(
+    integrations: IntegrationsConfig,
+    host: State<'_, SharedHost>,
+) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.apply_integrations(integrations)?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn connect_obs(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.connect_obs()?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn connect_ha(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        h.connect_ha()?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn save_scripts(scripts: Vec<ScriptEntry>, host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        h.save_scripts(scripts)?;
+        Ok(h.state.ui_state())
+    })
+}
+
+#[tauri::command]
+fn set_auto_profile(
+    page: String,
+    app: String,
+    host: State<'_, SharedHost>,
+) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        h.state.config.set_auto_profile(&page, &app);
+        h.state.save().map_err(|e| e.to_string())?;
+        Ok(h.state.ui_state())
+    })
+}
+
+#[tauri::command]
+fn set_auto_switch(enabled: bool, host: State<'_, SharedHost>) -> Result<UiState, String> {
+    with_host(&host, |h| {
+        h.state.config.set_auto_switch(enabled);
+        h.state.save().map_err(|e| e.to_string())?;
+        Ok(h.state.ui_state())
     })
 }
 
@@ -132,7 +381,14 @@ pub fn run() {
             let wdeck_config = config_dir.as_deref().map(state::official_wdeck_config);
             let backend = platform::default_backend();
             let loaded = AppState::load(config_path, wdeck_config, backend.name());
-            app.manage(Mutex::new(loaded));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let host = Arc::new(Mutex::new(Host::new(loaded, tx)));
+            {
+                let mut guard = host.lock().expect("host");
+                let _ = guard.auto_connect();
+            }
+            runtime::spawn_event_loop(app.handle().clone(), host.clone(), rx);
+            app.manage(host);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -140,10 +396,33 @@ pub fn run() {
             list_ports,
             probe_port,
             get_state,
+            get_snapshot,
             select_key,
             update_key,
             add_page,
-            select_page
+            select_page,
+            rename_page,
+            delete_page,
+            connect_device,
+            disconnect_device,
+            auto_connect,
+            device_status,
+            send_serial,
+            set_brightness,
+            save_settings,
+            start_calibration,
+            cancel_calibration,
+            resend_images,
+            trigger_key,
+            save_key_image,
+            export_layout,
+            import_layout,
+            save_integrations,
+            connect_obs,
+            connect_ha,
+            save_scripts,
+            set_auto_profile,
+            set_auto_switch
         ])
         .run(tauri::generate_context!())
         .expect("error while running Wdeck");

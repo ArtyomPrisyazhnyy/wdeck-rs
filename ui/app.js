@@ -4,8 +4,8 @@
 
   const tauri = window.__TAURI__;
   const invoke = tauri ? tauri.core.invoke : async () => { throw new Error('Tauri IPC unavailable'); };
+  const listen = tauri && tauri.event ? tauri.event.listen : async () => () => {};
 
-  // Minimal stroke icons (24 grid), drawn inline.
   const I = {
     folder: '<path d="M3.5 7a2 2 0 0 1 2-2h3.6l2 2h7.4a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>',
     multi: '<rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><path d="M17 13.5v7M13.5 17h7"/>',
@@ -37,13 +37,15 @@
     music: '<path d="M9 17.5V6l10-2v11"/><circle cx="6.8" cy="17.5" r="2.3"/><circle cx="16.8" cy="15" r="2.3"/>',
     chat: '<path d="M4 5.5h16v10H9l-5 4z"/>',
     plug: '<path d="M9 3.5v5M15 3.5v5M7 8.5h10v2a5 5 0 0 1-10 0zM12 15.5v5"/>',
+    back: '<path d="M15 6l-6 6 6 6"/>',
+    script: '<path d="M7 4.5h10v15H7z"/><path d="M9.5 8.5h5M9.5 12h5M9.5 15.5h3"/>',
   };
   const icon = (name) => '<svg viewBox="0 0 24 24" aria-hidden="true">' + (I[name] || I.keyboard) + '</svg>';
 
-  // Action catalogue mirrors the official toolbox (types are the config "type" values).
   const CATEGORIES = [
     { name: 'Global Control', icon: 'pointer', items: [
       { type: 'folder', label: 'Folder', title: 'FOLDER', color: '#1e1e24', icon: 'folder' },
+      { type: 'back', label: 'Back', title: 'BACK', color: '#64748b', icon: 'back' },
       { type: 'multi', label: 'Multi-Action', title: 'MACRO', color: '#ec4899', icon: 'multi' },
       { type: 'hotkey', label: 'Hotkey', title: 'KEY', color: '#508aa8', icon: 'keyboard', value: 'Shortcut, e.g. ctrl+shift+m' },
       { type: 'open', label: 'Launch', title: 'APP', color: '#10b981', icon: 'rocket', value: 'Program or file path' },
@@ -55,6 +57,7 @@
       { type: 'sys_shutdown', label: 'Shutdown', title: 'SHUTDOWN', color: '#ef4444', icon: 'power' },
       { type: 'sys_audio_switch', label: 'Audio Output', title: '', color: '#0ea5e9', icon: 'speaker' },
       { type: 'toggle', label: 'Toggle', title: 'OFF', color: '#64748b', icon: 'toggle' },
+      { type: 'script', label: 'Script', title: 'SCRIPT', color: '#a78bfa', icon: 'script', value: 'Path to .py / .sh / .exe' },
     ] },
     { name: 'OBS Studio', icon: 'film', items: [
       { type: 'obs_scene', label: 'Scene', title: '', color: '#7fa3bb', icon: 'film', value: 'Scene name' },
@@ -88,7 +91,7 @@
   ];
   const ACTIONS = new Map();
   CATEGORIES.forEach((c) => c.items.forEach((a) => ACTIONS.set(a.type, a)));
-  const VALUE_TYPES = new Set(['hotkey', 'open', 'url', 'obs_scene', 'obs_mute', 'ha_toggle', 'ha_state', 'ha_temp_up', 'ha_temp_down', 'app_vol_up', 'app_vol_down', 'app_vol_mute', 'app_vol_status', 'multi', 'folder', 'toggle']);
+  const VALUE_TYPES = new Set(['hotkey', 'open', 'url', 'obs_scene', 'obs_mute', 'ha_toggle', 'ha_state', 'ha_temp_up', 'ha_temp_down', 'app_vol_up', 'app_vol_down', 'app_vol_mute', 'app_vol_status', 'multi', 'folder', 'toggle', 'script']);
 
   const $ = (id) => document.getElementById(id);
   const state = {
@@ -98,6 +101,8 @@
     pickedPort: null,
     connectedPort: null,
     probing: false,
+    snapshot: null,
+    recordingHotkey: false,
   };
 
   let toastTimer = 0;
@@ -114,7 +119,23 @@
     return state.deck.pages.find((p) => p.id === state.deck.current_page) || state.deck.pages[0];
   }
 
-  // ---------- actions library ----------
+  function selectedKey() {
+    const page = currentPage();
+    const idx = state.deck && state.deck.selected_key;
+    return page && idx !== null && idx !== undefined ? page.keys[idx] : null;
+  }
+
+  function applyDeck(deck) {
+    if (deck && deck.pages) state.deck = deck;
+    else if (deck && deck.ui) {
+      state.deck = deck.ui;
+      state.snapshot = deck;
+    }
+    renderAll();
+    applyLive();
+    applyDevice(state.snapshot && state.snapshot.device);
+  }
+
   function renderActions(filter = '') {
     const q = filter.trim().toLowerCase();
     const list = $('actions-list');
@@ -149,11 +170,10 @@
     $('actions-empty').hidden = shown > 0;
   }
 
-  // ---------- deck ----------
   function keyInner(key) {
     if (!key) return '<span class="key-plus">+</span>';
     const a = ACTIONS.get(key.type);
-    const title = key.title || '';
+    const title = (key.title || '').replace(/\|/g, '\n');
     return '<div class="key-content"><span class="key-icon">' + icon(a ? a.icon : 'keyboard') + '</span>' +
       (title ? '<span class="key-title"></span>' : '') + '</div>';
   }
@@ -164,7 +184,7 @@
     if (key) {
       el.style.setProperty('--cell-color', key.color || 'var(--border)');
       const t = el.querySelector('.key-title');
-      if (t) t.textContent = key.title || '';
+      if (t) t.textContent = (key.title || '').replace(/\|/g, '\n');
     } else {
       el.style.removeProperty('--cell-color');
     }
@@ -179,6 +199,10 @@
         el.className = 'key';
         el.dataset.index = String(i);
         el.addEventListener('click', () => selectKey(i));
+        el.addEventListener('dblclick', async (e) => {
+          e.preventDefault();
+          try { applyDeck(await invoke('trigger_key', { index: i })); } catch (err) { toast(String(err)); }
+        });
         el.addEventListener('dragover', (e) => { e.preventDefault(); el.classList.add('drag-over'); });
         el.addEventListener('dragleave', () => el.classList.remove('drag-over'));
         el.addEventListener('drop', (e) => {
@@ -196,6 +220,19 @@
     });
   }
 
+  function applyLive() {
+    const live = state.snapshot && state.snapshot.live;
+    const grid = $('grid');
+    if (!live || !grid.children.length) return;
+    Array.from(grid.children).forEach((el, i) => {
+      el.classList.toggle('pressed', !!(live[i] && live[i].pressed));
+      if (live[i] && live[i].label) {
+        const t = el.querySelector('.key-title');
+        if (t) t.textContent = live[i].label;
+      }
+    });
+  }
+
   async function selectKey(i) {
     try {
       const next = state.deck.selected_key === i ? null : i;
@@ -210,7 +247,20 @@
     if (!a) return;
     const page = currentPage();
     const prev = page.keys[index] || {};
-    const key = Object.assign({}, prev, { type, color: a.color, title: a.title, value: prev.type === type ? (prev.value || '') : '' });
+    const key = Object.assign({}, prev, {
+      type,
+      color: a.color,
+      title: a.title,
+      value: prev.type === type ? (prev.value || '') : (type === 'folder' ? ('folder_' + (page.id === 'main' ? 'apps' : page.id)) : ''),
+    });
+    if (type === 'multi' && !key.steps) key.steps = [];
+    if (type === 'toggle') {
+      key.title_b = key.title_b || 'ON';
+      key.color_b = key.color_b || '#22c55e';
+      key.type_a = key.type_a || 'hotkey';
+      key.type_b = key.type_b || 'hotkey';
+      key.value_b = key.value_b || '';
+    }
     try {
       state.deck = await invoke('update_key', { index, key, page: page.id });
       if (state.deck.selected_key !== index) state.deck = await invoke('select_key', { index });
@@ -226,7 +276,6 @@
     } catch (e) { toast(String(e)); }
   }
 
-  // ---------- pages ----------
   function renderPages() {
     if (!state.deck) return;
     const page = currentPage();
@@ -253,10 +302,12 @@
     dd.appendChild(add);
   }
 
-  // ---------- inspector ----------
-  function fillTypeSelect() {
-    const sel = $('f-type');
+  function fillTypeSelect(sel) {
     sel.innerHTML = '';
+    const none = document.createElement('option');
+    none.value = '';
+    none.textContent = 'None';
+    sel.appendChild(none);
     for (const cat of CATEGORIES) {
       const g = document.createElement('optgroup');
       g.label = cat.name;
@@ -268,6 +319,34 @@
       }
       sel.appendChild(g);
     }
+  }
+
+  function renderSteps(key) {
+    const box = $('steps-editor');
+    box.innerHTML = '';
+    const steps = key.steps || [];
+    steps.forEach((step, i) => {
+      const row = document.createElement('div');
+      row.className = 'step-row';
+      row.innerHTML = '<select class="input"></select><input class="input" /><input class="input" type="number" min="0" /><button class="btn" type="button">×</button>';
+      fillTypeSelect(row.children[0]);
+      row.children[0].value = step.type || 'hotkey';
+      row.children[1].value = step.value || '';
+      row.children[2].value = step.delay_ms || 0;
+      const save = () => {
+        const next = (selectedKey().steps || []).slice();
+        next[i] = { type: row.children[0].value, value: row.children[1].value, delay_ms: Number(row.children[2].value) || 0 };
+        patchSelected({ steps: next });
+      };
+      row.children[0].addEventListener('change', save);
+      row.children[1].addEventListener('change', save);
+      row.children[2].addEventListener('change', save);
+      row.children[3].addEventListener('click', () => {
+        const next = (selectedKey().steps || []).filter((_, j) => j !== i);
+        patchSelected({ steps: next });
+      });
+      box.appendChild(row);
+    });
   }
 
   function renderInspector() {
@@ -302,7 +381,30 @@
     $('f-value').value = key ? key.value : '';
     $('field-value').hidden = !(key && VALUE_TYPES.has(key.type));
     $('f-value-label').textContent = a && a.value ? a.value : 'What it does';
-    for (const id of ['f-type', 'f-color', 'f-color-picker', 'f-title', 'f-value']) $(id).disabled = !key;
+    $('btn-record-hotkey').hidden = !(key && key.type === 'hotkey');
+    $('field-args').hidden = !(key && (key.type === 'open' || key.type === 'script'));
+    $('field-cwd').hidden = !(key && key.type === 'open');
+    $('field-method').hidden = !(key && key.type === 'url');
+    $('field-body').hidden = !(key && key.type === 'url');
+    $('field-steps').hidden = !(key && key.type === 'multi');
+    $('field-toggle').hidden = !(key && key.type === 'toggle');
+    $('field-long').hidden = !key;
+    if (key) {
+      $('f-args').value = key.args || '';
+      $('f-cwd').value = key.cwd || '';
+      $('f-method').value = key.method || '';
+      $('f-body').value = key.body || '';
+      $('f-title-b').value = key.title_b || '';
+      $('f-value-b').value = key.value_b || '';
+      $('f-color-b').value = /^#[0-9a-f]{6}$/i.test(key.color_b || '') ? key.color_b : '#22c55e';
+      const lp = key.long_press || {};
+      $('f-long-type').value = lp.type || '';
+      $('f-long-value').value = lp.value || '';
+      if (key.type === 'multi') renderSteps(key);
+    }
+    for (const id of ['f-type', 'f-color', 'f-color-picker', 'f-title', 'f-value', 'f-args', 'f-cwd', 'f-method', 'f-body', 'f-title-b', 'f-value-b', 'f-color-b', 'f-long-type', 'f-long-value']) {
+      if ($(id)) $(id).disabled = !key;
+    }
     $('btn-clear').disabled = !key;
   }
 
@@ -319,13 +421,29 @@
     } catch (e) { toast(String(e)); }
   }
 
-  // ---------- device ----------
   function setConn(kind, text) {
     for (const el of [$('conn-dot'), $('device-dot')]) {
       el.classList.remove('connected', 'busy', 'failed');
       if (kind) el.classList.add(kind);
     }
     $('conn-dot').title = text;
+  }
+
+  function applyDevice(device) {
+    if (!device) return;
+    if (device.connected) {
+      state.connectedPort = device.port;
+      setConn('connected', 'Connected on ' + device.port);
+      $('device-label').textContent = device.port + ' · ' + (device.model || 'Wdeck') + (device.calibrating ? ' · calibrating' : '');
+    } else if (device.last_error) {
+      setConn('failed', device.last_error);
+      $('device-label').textContent = (device.port || 'No device') + ' · ' + device.last_error;
+    }
+    const log = $('probe-log');
+    if (state.snapshot && state.snapshot.logs && log) {
+      log.hidden = false;
+      log.textContent = state.snapshot.logs.slice(-40).join('\n');
+    }
   }
 
   async function refreshPorts() {
@@ -338,7 +456,7 @@
     if (!state.pickedPort || !state.ports.some((p) => p.name === state.pickedPort)) {
       const manual = state.info && state.info.manual_port;
       const usb = state.ports.find((p) => p.usb);
-      state.pickedPort = (manual && state.ports.some((p) => p.name === manual)) ? manual : (usb ? usb.name : (state.ports[0] ? state.ports[0].name : null));
+      state.pickedPort = (manual && state.ports.some((p) => p.name === manual)) ? manual : (usb ? usb.name : null);
     }
     renderPorts();
   }
@@ -355,7 +473,7 @@
     for (const p of state.ports) {
       const b = document.createElement('button');
       b.className = 'dropdown-item' + (p.name === state.pickedPort ? ' picked' : '');
-      const meta = [p.product, p.vid_pid, p.usb ? null : p.kind].filter(Boolean).join(' · ');
+      const meta = [p.adapter, p.product, p.vid_pid, p.usb ? null : p.kind].filter(Boolean).join(' · ');
       b.innerHTML = '<span class="pick"></span><span></span><span class="meta"></span>';
       b.children[1].textContent = p.name;
       b.children[2].textContent = meta;
@@ -363,33 +481,24 @@
       list.appendChild(b);
     }
     $('btn-connect').disabled = !state.pickedPort || state.probing;
+    $('btn-connect').textContent = state.connectedPort ? 'Disconnect' : 'Connect';
   }
 
   async function connect() {
+    if (state.connectedPort) {
+      try { applyDeck(await invoke('disconnect_device')); state.connectedPort = null; renderPorts(); } catch (e) { toast(String(e)); }
+      return;
+    }
     if (!state.pickedPort || state.probing) return;
     state.probing = true;
     renderPorts();
-    setConn('busy', 'Probing ' + state.pickedPort + '…');
-    $('device-label').textContent = state.pickedPort + ' · probing';
+    setConn('busy', 'Connecting ' + state.pickedPort + '…');
+    $('device-label').textContent = state.pickedPort + ' · connecting';
     const log = $('probe-log');
     log.hidden = false;
-    log.textContent = 'Opening ' + state.pickedPort + ' at 250000 baud, sending PING…';
+    log.textContent = 'Opening ' + state.pickedPort + ' at 250000 baud…';
     try {
-      const r = await invoke('probe_port', { port: state.pickedPort });
-      const lines = [];
-      if (r.error) lines.push('Error: ' + r.error);
-      lines.push(...r.lines);
-      lines.push((r.wdeck ? 'Wdeck answered PONG_WDECK_DIY' : 'No PONG_WDECK_DIY received') + ' (' + r.elapsed_ms + ' ms)');
-      log.textContent = lines.join('\n');
-      if (r.wdeck) {
-        state.connectedPort = r.port;
-        setConn('connected', 'Connected on ' + r.port);
-        $('device-label').textContent = r.port + ' · Wdeck';
-      } else {
-        state.connectedPort = null;
-        setConn(r.error ? 'failed' : null, r.error || 'No Wdeck on ' + r.port);
-        $('device-label').textContent = r.port + (r.error ? ' · busy/unavailable' : ' · no reply');
-      }
+      applyDeck(await invoke('connect_device', { port: state.pickedPort }));
     } catch (e) {
       log.textContent = 'Error: ' + e;
       setConn('failed', String(e));
@@ -399,60 +508,215 @@
     }
   }
 
-  // ---------- views ----------
-  const VIEWS = {
-    devices: ['Devices', 'Device list, flashing and the DIY setup guide will live here.'],
-    layouts: ['Layouts', 'Page overview, smart profiles and preset library will live here.'],
-    settings: ['Settings', 'General settings, audio devices, brightness and appearance.'],
-    discord: ['Discord', 'Discord integration settings.'],
-    firmware: ['Firmware and serial console', 'Flashing the stock Wdeck firmware and a serial console.'],
-    about: ['About', 'Wdeck-rs — a Rust + Tauri port of the Wdeck host app.'],
-  };
+  function field(label, id, value, type) {
+    return '<label for="' + id + '">' + label + '</label><input class="input" id="' + id + '" type="' + (type || 'text') + '" value="' + String(value || '').replace(/"/g, '&quot;') + '" />';
+  }
 
   function showView(view) {
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
     const editor = view === 'editor';
     document.querySelector('.workspace').hidden = !editor;
     $('view-panel').hidden = editor;
-    if (!editor) {
-      const [title, text] = VIEWS[view] || [view, ''];
-      $('view-title').textContent = title;
-      $('view-text').textContent = text;
-      const extra = $('view-extra');
-      extra.innerHTML = '';
-      if (view === 'about' || view === 'settings') {
-        const dl = document.createElement('dl');
-        dl.className = 'kv';
-        const rows = [
-          ['Platform', state.deck ? state.deck.platform : ''],
-          ['Version', state.info ? state.info.version : ''],
-          ['Profile file', state.deck ? state.deck.config_path : ''],
-          ['Imported from Wdeck', state.deck && state.deck.imported_from_wdeck ? 'yes (first start)' : 'no'],
-        ];
-        for (const [k, v] of rows) {
-          const dt = document.createElement('dt'); dt.textContent = k;
-          const dd = document.createElement('dd'); dd.textContent = v;
-          dl.append(dt, dd);
-        }
-        extra.appendChild(dl);
-        if (view === 'settings') {
-          const b = document.createElement('button');
-          b.className = 'btn';
-          b.style.marginTop = '18px';
-          b.textContent = document.documentElement.dataset.theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme';
-          b.addEventListener('click', () => {
-            const light = document.documentElement.dataset.theme !== 'light';
-            if (light) document.documentElement.dataset.theme = 'light'; else delete document.documentElement.dataset.theme;
-            try { localStorage.setItem('wdeck_theme', light ? 'light' : 'dark'); } catch (e) {}
-            b.textContent = light ? 'Switch to dark theme' : 'Switch to light theme';
-          });
-          extra.appendChild(b);
-        }
+    if (editor) return;
+    const extra = $('view-extra');
+    extra.innerHTML = '';
+    const settings = (state.deck && state.deck.settings) || {};
+    const integ = (state.deck && state.deck.integrations) || {};
+    if (view === 'devices') {
+      $('view-title').textContent = 'Devices';
+      $('view-text').textContent = 'Pick a serial port, connect, and control brightness, baud and calibration.';
+      extra.innerHTML = '<div class="form-grid">' +
+        field('Serial port', 'dev-port', state.pickedPort || settings.manual_port || '') +
+        field('Baud rate', 'dev-baud', settings.baud || 250000, 'number') +
+        field('Brightness', 'dev-bright', settings.brightness == null ? 255 : settings.brightness, 'number') +
+        '<label>Auto-connect</label><input type="checkbox" id="dev-auto"' + (settings.auto_connect !== false ? ' checked' : '') + ' />' +
+        '<label>Cancel calibration on connect</label><input type="checkbox" id="dev-calib"' + (settings.cancel_calib !== false ? ' checked' : '') + ' />' +
+        '</div><div class="dropdown-actions" style="justify-content:flex-start;margin-top:16px">' +
+        '<button class="btn" id="dev-refresh">Refresh ports</button>' +
+        '<button class="btn primary" id="dev-connect">Connect</button>' +
+        '<button class="btn" id="dev-disconnect">Disconnect</button>' +
+        '<button class="btn" id="dev-calib-cancel">CALIB_CANCEL</button>' +
+        '<button class="btn" id="dev-calib-start">Calibrate</button>' +
+        '<button class="btn" id="dev-resend">Send pictures again</button>' +
+        '</div><div class="serial-log" id="dev-log"></div>';
+      extra.querySelector('#dev-refresh').onclick = refreshPorts;
+      extra.querySelector('#dev-connect').onclick = async () => {
+        state.pickedPort = extra.querySelector('#dev-port').value.trim();
+        await saveDeviceSettings(extra);
+        await connect();
+      };
+      extra.querySelector('#dev-disconnect').onclick = async () => applyDeck(await invoke('disconnect_device'));
+      extra.querySelector('#dev-calib-cancel').onclick = () => invoke('cancel_calibration').catch((e) => toast(String(e)));
+      extra.querySelector('#dev-calib-start').onclick = () => invoke('start_calibration').catch((e) => toast(String(e)));
+      extra.querySelector('#dev-resend').onclick = async () => applyDeck(await invoke('resend_images'));
+      extra.querySelector('#dev-bright').onchange = async (e) => applyDeck(await invoke('set_brightness', { value: Number(e.target.value) }));
+      if (state.snapshot) extra.querySelector('#dev-log').textContent = (state.snapshot.logs || []).join('\n');
+    } else if (view === 'layouts') {
+      $('view-title').textContent = 'Layouts';
+      $('view-text').textContent = 'Rename pages, export or import a layout, including official Wdeck config.json files.';
+      const wrap = document.createElement('div');
+      const auto = document.createElement('label');
+      auto.className = 'page-row';
+      auto.innerHTML = '<input type="checkbox" id="auto-switch" /> Switch page from the focused app';
+      auto.querySelector('#auto-switch').checked = state.deck.auto_switch !== false;
+      auto.querySelector('#auto-switch').onchange = async (e) => {
+        state.deck = await invoke('set_auto_switch', { enabled: e.target.checked });
+      };
+      wrap.appendChild(auto);
+      (state.deck.pages || []).forEach((p) => {
+        const row = document.createElement('div');
+        row.className = 'page-row';
+        row.innerHTML = '<input class="input" /><input class="input" placeholder="App name for auto-switch" /><button class="btn">Open</button><button class="btn">Delete</button>';
+        row.children[0].value = p.name;
+        row.children[1].value = (state.deck.auto_profiles && state.deck.auto_profiles[p.id]) || '';
+        row.children[0].onchange = async () => { state.deck = await invoke('rename_page', { page: p.id, name: row.children[0].value }); renderAll(); };
+        row.children[1].onchange = async () => { state.deck = await invoke('set_auto_profile', { page: p.id, app: row.children[1].value }); };
+        row.children[2].onclick = async () => { state.deck = await invoke('select_page', { page: p.id }); showView('editor'); renderAll(); };
+        row.children[3].onclick = async () => { try { state.deck = await invoke('delete_page', { page: p.id }); showView('layouts'); } catch (e) { toast(String(e)); } };
+        wrap.appendChild(row);
+      });
+      const actions = document.createElement('div');
+      actions.className = 'dropdown-actions';
+      actions.style.justifyContent = 'flex-start';
+      actions.innerHTML = '<button class="btn" id="lay-export">Export layout</button><label class="btn">Import<input type="file" id="lay-import" accept="application/json" hidden /></label>';
+      wrap.appendChild(actions);
+      extra.appendChild(wrap);
+      extra.querySelector('#lay-export').onclick = async () => {
+        const text = await invoke('export_layout');
+        const blob = new Blob([text], { type: 'application/json' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'wdeck-layout.json';
+        a.click();
+      };
+      extra.querySelector('#lay-import').onchange = async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const text = await file.text();
+        try { state.deck = await invoke('import_layout', { text }); toast('Layout imported'); renderAll(); } catch (err) { toast(String(err)); }
+      };
+    } else if (view === 'settings') {
+      $('view-title').textContent = 'Settings';
+      $('view-text').textContent = 'OBS Studio, Home Assistant, scripts and appearance.';
+      extra.innerHTML = '<div class="form-grid">' +
+        field('OBS host', 'obs-host', integ.obs_host || '127.0.0.1') +
+        field('OBS port', 'obs-port', integ.obs_port || 4455, 'number') +
+        field('OBS password', 'obs-pass', integ.obs_password || '', 'password') +
+        field('Home Assistant URL', 'ha-url', integ.ha_url || '') +
+        field('Home Assistant token', 'ha-token', integ.ha_token || '', 'password') +
+        field('Script name', 'script-name', '') +
+        field('Script path', 'script-path', '') +
+        field('Script args', 'script-args', '') +
+        '</div><div class="dropdown-actions" style="justify-content:flex-start;margin-top:16px">' +
+        '<button class="btn primary" id="int-save">Save & connect</button>' +
+        '<button class="btn" id="script-add">Add script</button>' +
+        '<button class="btn" id="theme-toggle">Toggle theme</button>' +
+        '</div><p id="int-status"></p><div id="script-list"></div>';
+      extra.querySelector('#int-save').onclick = async () => {
+        const integrations = {
+          obs_host: extra.querySelector('#obs-host').value,
+          obs_port: Number(extra.querySelector('#obs-port').value) || 4455,
+          obs_password: extra.querySelector('#obs-pass').value,
+          ha_url: extra.querySelector('#ha-url').value,
+          ha_token: extra.querySelector('#ha-token').value,
+          discord_client_id: integ.discord_client_id || '',
+          discord_client_secret: integ.discord_client_secret || '',
+          discord_token: integ.discord_token || '',
+        };
+        try {
+          applyDeck(await invoke('save_integrations', { integrations }));
+          try { applyDeck(await invoke('connect_obs')); } catch (e) { toast('OBS: ' + e); }
+          try { applyDeck(await invoke('connect_ha')); } catch (e) { toast('Home Assistant: ' + e); }
+        } catch (e) { toast(String(e)); }
+      };
+      extra.querySelector('#script-add').onclick = async () => {
+        const scripts = (state.deck.scripts || []).slice();
+        scripts.push({
+          id: 'script_' + Date.now(),
+          name: extra.querySelector('#script-name').value || 'Script',
+          path: extra.querySelector('#script-path').value,
+          args: extra.querySelector('#script-args').value,
+        });
+        state.deck = await invoke('save_scripts', { scripts });
+        showView('settings');
+      };
+      extra.querySelector('#theme-toggle').onclick = () => {
+        const light = document.documentElement.dataset.theme !== 'light';
+        if (light) document.documentElement.dataset.theme = 'light'; else delete document.documentElement.dataset.theme;
+        try { localStorage.setItem('wdeck_theme', light ? 'light' : 'dark'); } catch (e) {}
+      };
+      const list = extra.querySelector('#script-list');
+      (state.deck.scripts || []).forEach((s) => {
+        const p = document.createElement('p');
+        p.textContent = s.name + ' · ' + s.path;
+        list.appendChild(p);
+      });
+      if (state.snapshot) extra.querySelector('#int-status').textContent =
+        'OBS: ' + state.snapshot.integrations.obs + ' · HA: ' + state.snapshot.integrations.home_assistant;
+    } else if (view === 'discord') {
+      $('view-title').textContent = 'Discord';
+      $('view-text').textContent = 'Create a Discord application, add redirect http://127.0.0.1, then paste the Client ID and Secret. Without them the keys send Discord’s default mute/deafen shortcuts.';
+      extra.innerHTML = '<div class="form-grid">' +
+        field('Client ID', 'dc-id', integ.discord_client_id || '') +
+        field('Client secret', 'dc-secret', integ.discord_client_secret || '', 'password') +
+        field('Access token (optional)', 'dc-token', integ.discord_token || '', 'password') +
+        '</div><button class="btn primary" id="dc-save" style="margin-top:16px">Save</button>';
+      extra.querySelector('#dc-save').onclick = async () => {
+        const integrations = Object.assign({}, integ, {
+          discord_client_id: extra.querySelector('#dc-id').value,
+          discord_client_secret: extra.querySelector('#dc-secret').value,
+          discord_token: extra.querySelector('#dc-token').value,
+        });
+        applyDeck(await invoke('save_integrations', { integrations }));
+        toast('Discord settings saved');
+      };
+    } else if (view === 'firmware') {
+      $('view-title').textContent = 'Firmware and serial console';
+      $('view-text').textContent = 'Live Serial v2 log. Quick commands talk to the connected deck.';
+      extra.innerHTML = '<div class="dropdown-actions" style="justify-content:flex-start">' +
+        '<button class="btn" data-cmd="PING">Ping</button>' +
+        '<button class="btn" data-cmd="CAPS">CAPS</button>' +
+        '<button class="btn" data-cmd="HW_INFO">HW_INFO</button>' +
+        '<button class="btn" data-cmd="TEST">Screen test</button>' +
+        '<button class="btn" data-cmd="CALIB">Calibrate</button>' +
+        '<button class="btn" data-cmd="CALIB_CANCEL">CALIB_CANCEL</button>' +
+        '<button class="btn" data-cmd="RESET">Restart</button>' +
+        '</div><div class="file-row" style="margin-top:12px"><input class="input" id="console-line" placeholder="Serial command" /><button class="btn" id="console-send">Send</button></div>' +
+        '<div class="serial-log" id="console-log"></div>';
+      extra.querySelectorAll('[data-cmd]').forEach((b) => b.onclick = () => invoke('send_serial', { line: b.dataset.cmd }).catch((e) => toast(String(e))));
+      extra.querySelector('#console-send').onclick = () => invoke('send_serial', { line: extra.querySelector('#console-line').value }).catch((e) => toast(String(e)));
+      if (state.snapshot) extra.querySelector('#console-log').textContent = (state.snapshot.logs || []).join('\n');
+    } else {
+      $('view-title').textContent = 'About';
+      $('view-text').textContent = 'Wdeck-rs — a Rust + Tauri port of the Wdeck host app.';
+      const dl = document.createElement('dl');
+      dl.className = 'kv';
+      const rows = [
+        ['Platform', state.deck ? state.deck.platform : ''],
+        ['Version', state.info ? state.info.version : ''],
+        ['Profile file', state.deck ? state.deck.config_path : ''],
+        ['Imported from Wdeck', state.deck && state.deck.imported_from_wdeck ? 'yes (first start)' : 'no'],
+      ];
+      for (const [k, v] of rows) {
+        const dt = document.createElement('dt'); dt.textContent = k;
+        const dd = document.createElement('dd'); dd.textContent = v;
+        dl.append(dt, dd);
       }
+      extra.appendChild(dl);
     }
   }
 
-  // ---------- dropdowns ----------
+  async function saveDeviceSettings(root) {
+    const settings = Object.assign({}, (state.deck && state.deck.settings) || {}, {
+      manual_port: root.querySelector('#dev-port').value.trim(),
+      baud: Number(root.querySelector('#dev-baud').value) || 250000,
+      brightness: Number(root.querySelector('#dev-bright').value) || 255,
+      auto_connect: root.querySelector('#dev-auto').checked,
+      cancel_calib: root.querySelector('#dev-calib').checked,
+    });
+    applyDeck(await invoke('save_settings', { settings }));
+  }
+
   function closeDropdowns() {
     for (const id of ['page-chip', 'device-chip']) $(id).classList.remove('open');
     $('page-dropdown').hidden = true;
@@ -470,12 +734,41 @@
     renderInspector();
   }
 
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result || '');
+        resolve(text.split(',')[1] || '');
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+  }
+
   async function init() {
     renderActions();
-    fillTypeSelect();
+    fillTypeSelect($('f-type'));
+    fillTypeSelect($('f-long-type'));
 
     $('action-search').addEventListener('input', (e) => renderActions(e.target.value));
     document.addEventListener('keydown', (e) => {
+      if (state.recordingHotkey) {
+        e.preventDefault();
+        const parts = [];
+        if (e.ctrlKey) parts.push('ctrl');
+        if (e.shiftKey) parts.push('shift');
+        if (e.altKey) parts.push('alt');
+        if (e.metaKey) parts.push(navigator.platform.includes('Mac') ? 'cmd' : 'win');
+        const key = e.key.length === 1 ? e.key.toLowerCase() : e.key.toLowerCase();
+        if (!['control', 'shift', 'alt', 'meta'].includes(key)) {
+          parts.push(key === ' ' ? 'space' : key);
+          state.recordingHotkey = false;
+          $('btn-record-hotkey').textContent = 'Record shortcut';
+          patchSelected({ value: parts.join('+') });
+        }
+        return;
+      }
       const typing = /input|textarea|select/i.test(document.activeElement.tagName);
       if (e.key === '/' && !typing) { e.preventDefault(); $('action-search').focus(); }
       if (e.key === 'Escape') { closeDropdowns(); }
@@ -499,12 +792,66 @@
     $('f-color').addEventListener('change', (e) => { if (/^#[0-9a-f]{6}$/i.test(e.target.value.trim())) patchSelected({ color: e.target.value.trim().toLowerCase() }); else renderInspector(); });
     $('f-title').addEventListener('change', (e) => patchSelected({ title: e.target.value }));
     $('f-value').addEventListener('change', (e) => patchSelected({ value: e.target.value }));
+    $('f-args').addEventListener('change', (e) => patchSelected({ args: e.target.value }));
+    $('f-cwd').addEventListener('change', (e) => patchSelected({ cwd: e.target.value }));
+    $('f-method').addEventListener('change', (e) => patchSelected({ method: e.target.value }));
+    $('f-body').addEventListener('change', (e) => patchSelected({ body: e.target.value }));
+    $('f-title-b').addEventListener('change', (e) => patchSelected({ title_b: e.target.value }));
+    $('f-value-b').addEventListener('change', (e) => patchSelected({ value_b: e.target.value }));
+    $('f-color-b').addEventListener('input', (e) => patchSelected({ color_b: e.target.value }));
+    $('f-long-type').addEventListener('change', (e) => {
+      const key = selectedKey();
+      patchSelected({ long_press: { type: e.target.value, value: (key && key.long_press && key.long_press.value) || $('f-long-value').value } });
+    });
+    $('f-long-value').addEventListener('change', (e) => {
+      patchSelected({ long_press: { type: $('f-long-type').value, value: e.target.value } });
+    });
+    $('btn-add-step').addEventListener('click', () => {
+      const key = selectedKey();
+      if (!key) return;
+      patchSelected({ steps: (key.steps || []).concat([{ type: 'hotkey', value: '', delay_ms: 0 }]) });
+    });
+    $('btn-record-hotkey').addEventListener('click', () => {
+      state.recordingHotkey = true;
+      $('btn-record-hotkey').textContent = 'Press the shortcut…';
+    });
+    $('btn-reset-image').addEventListener('click', () => patchSelected({ image: '' }));
+    $('f-image').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file || state.deck.selected_key === null) return;
+      try {
+        const data_base64 = await readFileAsBase64(file);
+        state.deck = await invoke('save_key_image', { index: state.deck.selected_key, filename: file.name, data_base64, slot: 'a' });
+        renderAll();
+      } catch (err) { toast(String(err)); }
+    });
+    $('f-image-b').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file || state.deck.selected_key === null) return;
+      try {
+        const data_base64 = await readFileAsBase64(file);
+        state.deck = await invoke('save_key_image', { index: state.deck.selected_key, filename: file.name, data_base64, slot: 'b' });
+        renderAll();
+      } catch (err) { toast(String(err)); }
+    });
 
     document.querySelectorAll('.nav-btn').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
+
+    await listen('host-snapshot', (ev) => {
+      state.snapshot = ev.payload;
+      if (ev.payload && ev.payload.ui) state.deck = ev.payload.ui;
+      applyLive();
+      applyDevice(ev.payload && ev.payload.device);
+      const clog = $('console-log');
+      if (clog && ev.payload && ev.payload.logs) clog.textContent = ev.payload.logs.join('\n');
+      const dlog = $('dev-log');
+      if (dlog && ev.payload && ev.payload.logs) dlog.textContent = ev.payload.logs.join('\n');
+    });
 
     try {
       state.info = await invoke('app_info');
       state.deck = await invoke('get_state');
+      applyDeck(await invoke('get_snapshot'));
     } catch (e) {
       toast('Backend unavailable: ' + e);
       state.deck = { pages: [{ id: 'main', name: 'Main page', keys: Array(15).fill(null) }], current_page: 'main', selected_key: null, platform: '', config_path: '', imported_from_wdeck: false };
@@ -512,7 +859,9 @@
     renderAll();
     await refreshPorts();
     const usb = state.ports.find((p) => p.usb);
-    $('device-label').textContent = state.pickedPort ? state.pickedPort + ' · not checked' : (usb ? usb.name : 'No device');
+    if (!(state.snapshot && state.snapshot.device && state.snapshot.device.connected)) {
+      $('device-label').textContent = state.pickedPort ? state.pickedPort + ' · not checked' : (usb ? usb.name : 'No device');
+    }
   }
 
   init();
