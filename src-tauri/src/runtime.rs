@@ -362,7 +362,7 @@ impl Host {
                             key.image_path().map(str::to_owned),
                         )
                     };
-                    let encoded = self.prepare_image(encode_key_image(image.as_deref(), &color, &title));
+                    let encoded = self.prepare_image(encode_key_image(image.as_deref(), &key.kind, &color, &title));
                     keep_ids.push(encoded.img_id.clone());
                     self.ensure_uploaded(&encoded)?;
                     let rgb = Rgb::from_hex(&color);
@@ -384,7 +384,7 @@ impl Host {
                     self.send_command(cmd)?;
                     if key.kind == "toggle" {
                         let alt = key.toggle_b();
-                        let alt_img = self.prepare_image(encode_key_image(alt.image_path(), &alt.color, &alt.title));
+                        let alt_img = self.prepare_image(encode_key_image(alt.image_path(), &alt.kind, &alt.color, &alt.title));
                         keep_ids.push(alt_img.img_id.clone());
                         self.ensure_uploaded(&alt_img)?;
                         let alt_cmd = if alt_img.gif {
@@ -474,9 +474,14 @@ impl Host {
                     }
                 }
             }
-            let generated = self.prepare_image(image::encode_generated(&key.color, &key.title));
+            let generated = self.prepare_image(image::encode_generated(&key.kind, &key.color, &key.title));
             if generated.img_id == img_id {
                 return self.ensure_uploaded_force(&generated);
+            }
+            let alt = key.toggle_b();
+            let generated_b = self.prepare_image(image::encode_generated(&alt.kind, &alt.color, &alt.title));
+            if generated_b.img_id == img_id {
+                return self.ensure_uploaded_force(&generated_b);
             }
         }
         Err(format!("REQ_IMG for unknown id {img_id}"))
@@ -573,13 +578,13 @@ fn live_title(live: Option<&LiveKey>, key: &KeyConfig) -> String {
         .unwrap_or_else(|| key.title.clone())
 }
 
-fn encode_key_image(path: Option<&str>, color: &str, title: &str) -> EncodedImage {
+fn encode_key_image(path: Option<&str>, kind: &str, color: &str, title: &str) -> EncodedImage {
     if let Some(path) = path {
         if let Ok(encoded) = image::encode_path(Path::new(path)) {
             return encoded;
         }
     }
-    image::encode_generated(color, title)
+    image::encode_generated(kind, color, title)
 }
 
 fn sanitize_filename(name: &str) -> String {
