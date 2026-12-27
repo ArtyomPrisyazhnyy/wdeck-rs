@@ -5,6 +5,7 @@
 
 mod actions;
 mod device;
+mod firmware;
 mod integrations;
 mod platform;
 mod protocol;
@@ -19,6 +20,7 @@ use base64::Engine;
 use tauri::{Manager, State};
 
 use device::{PortInfo, ProbeResult};
+use firmware::{FlashProgress, FlashStage, FirmwareInfo};
 use runtime::{Host, HostSnapshot, SharedHost};
 use state::{
     AppState, DeviceSettings, IntegrationsConfig, KeyConfig, ScriptEntry, UiState,
@@ -396,6 +398,112 @@ fn set_auto_switch(enabled: bool, host: State<'_, SharedHost>) -> Result<UiState
     })
 }
 
+#[tauri::command]
+fn firmware_info() -> Result<FirmwareInfo, String> {
+    firmware::firmware_info()
+}
+
+#[tauri::command]
+async fn flash_firmware(
+    app: tauri::AppHandle,
+    host: State<'_, SharedHost>,
+    port: String,
+    erase_all: bool,
+    reconnect: bool,
+    custom_bin_base64: Option<String>,
+    flash_baud: Option<u32>,
+) -> Result<HostSnapshot, String> {
+    use tauri::Emitter;
+
+    let port = port.trim().to_string();
+    if port.is_empty() {
+        return Err("Pick a serial port before flashing.".into());
+    }
+    let _guard = firmware::FlashGuard::acquire()?;
+    let flash_baud = firmware::normalize_flash_baud(flash_baud.unwrap_or(firmware::FLASH_BAUD))?;
+    let plan = match custom_bin_base64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(data) => firmware::custom_plan(firmware::decode_custom_bin(data)?, erase_all)?,
+        None => firmware::bundled_plan(erase_all)?,
+    };
+
+    let mut stage = FlashStage::Idle;
+    let emit = |stage: &mut FlashStage, progress: FlashProgress| {
+        if stage.can_transition(progress.stage) || progress.stage == *stage {
+            *stage = progress.stage;
+        }
+        let _ = app.emit("firmware-flash-progress", progress);
+    };
+    emit(
+        &mut stage,
+        FlashProgress {
+            stage: FlashStage::Disconnecting,
+            percent: 2,
+            message: format!("Releasing {port} before flashing"),
+            log: Some(format!("Disconnecting any open session on {port}")),
+        },
+    );
+
+    with_host(&host, |h| h.disconnect())?;
+    tokio_sleep(Duration::from_millis(350)).await;
+
+    let flash_port = port.clone();
+    let flash_result = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || {
+            firmware::flash_plan(&flash_port, &plan, flash_baud, |progress| {
+                let _ = app.emit("firmware-flash-progress", progress);
+            })
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    if let Err(fail) = flash_result {
+        emit(
+            &mut stage,
+            FlashProgress {
+                stage: FlashStage::Error,
+                percent: fail.percent,
+                message: fail.summary.clone(),
+                log: Some(fail.detail),
+            },
+        );
+        return Err(fail.summary);
+    }
+
+    if reconnect {
+        emit(
+            &mut stage,
+            FlashProgress {
+                stage: FlashStage::Reconnecting,
+                percent: 98,
+                message: format!("Reconnecting to {port}"),
+                log: Some(format!("Waiting for the deck to boot on {port}")),
+            },
+        );
+        tokio_sleep(Duration::from_millis(1800)).await;
+        let _ = with_host(&host, |h| h.connect(port.clone()));
+    }
+
+    emit(
+        &mut stage,
+        FlashProgress {
+            stage: FlashStage::Done,
+            percent: 100,
+            message: "Firmware flash finished".into(),
+            log: Some("After flashing, save Wi-Fi credentials in the Wi-Fi section.".into()),
+        },
+    );
+
+    with_host(&host, |h| Ok(h.snapshot()))
+}
+
+async fn tokio_sleep(duration: Duration) {
+    tauri::async_runtime::spawn_blocking(move || std::thread::sleep(duration))
+        .await
+        .ok();
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -454,7 +562,9 @@ pub fn run() {
             connect_ha,
             save_scripts,
             set_auto_profile,
-            set_auto_switch
+            set_auto_switch,
+            firmware_info,
+            flash_firmware
         ])
         .run(tauri::generate_context!())
         .expect("error while running Wdeck");

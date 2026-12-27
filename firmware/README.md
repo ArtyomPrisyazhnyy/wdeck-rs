@@ -8,9 +8,9 @@ You can flash a prebuilt image, or compile this folder yourself.
 
 | Way | How |
 |---|---|
+| wdeck-rs | Open **Devices** or **Firmware**, pick the USB serial port, press **Flash ESP32**. The app ships a prebuilt ILI9488 image and talks to the ROM bootloader itself, so the PC does not need Python, `esptool` or `arduino-cli`. |
 | Web flasher | Chrome, Edge or Opera: https://w-deck.com/flash. Pick your display, connect, install. The stock image has no Wi-Fi TCP server. |
-| Wdeck app | Firmware tab, pick the board and the display, press Build & upload. |
-| This repository | Compile `firmware/wdeck_firmware.ino` as described below, then flash over USB. |
+| This repository | Run `firmware/build.sh` to regenerate `firmware/prebuilt/`, or compile `firmware/wdeck_firmware.ino` as described below, then flash over USB. |
 
 If the flasher stops at "Connecting...", hold the BOOT button on the ESP32 while you press Install. If no port appears, try another cable or install the CP210x or CH340 driver.
 
@@ -72,9 +72,22 @@ Optional compile-time Wi-Fi defaults (the board still accepts `WIFI_SET` later):
 
 Put those lines at the top of `wdeck_firmware.ino` before compiling, or leave the empty defaults and provision over USB.
 
+### Prebuilt image
+
+`firmware/build.sh` installs the ESP32 core and libraries if needed, copies `User_Setup.h` into TFT_eSPI, compiles the sketch, and writes:
+
+- `firmware/prebuilt/wdeck-ili9488-tft-wifi.bin` — merged program image starting at `0x1000`
+- `firmware/prebuilt/{bootloader,partitions,boot_app0,app}.bin` — the segments the app actually writes
+- `firmware/prebuilt/manifest.json` — version, size, MD5/SHA-256 and build date
+
+The in-app flasher writes those segments and leaves NVS (`0x9000`) plus LittleFS pictures (`0x210000`) in place unless **Erase entire flash** is ticked.
+
 ### arduino-cli
 
 ```sh
+firmware/build.sh
+
+# or compile the sketch yourself:
 arduino-cli core update-index
 arduino-cli core install esp32:esp32
 arduino-cli lib install "TFT_eSPI@2.5.43" "AnimatedGIF@2.2.0"

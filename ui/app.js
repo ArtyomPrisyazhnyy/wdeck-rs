@@ -586,6 +586,92 @@
     return '<label for="' + id + '">' + label + '</label><input class="input" id="' + id + '" type="' + (type || 'text') + '" value="' + String(value || '').replace(/"/g, '&quot;') + '" />';
   }
 
+  function firmwareFlasherHtml(prefix) {
+    const ports = (state.ports || []).map((p) => '<option value="' + p.name + '"' + (p.name === state.pickedPort ? ' selected' : '') + '>' + p.name + (p.adapter ? ' · ' + p.adapter : '') + '</option>').join('');
+    return '<h2 class="section-title">Firmware</h2>' +
+      '<div class="fw-card">' +
+      '<dl class="fw-meta" id="' + prefix + '-fw-meta"><dt>Bundled</dt><dd>Loading firmware info…</dd></dl>' +
+      '<div class="form-grid">' +
+      '<label for="' + prefix + '-fw-port">Serial port</label><select class="input" id="' + prefix + '-fw-port">' + (ports || '<option value="">No serial ports found</option>') + '</select>' +
+      '<label for="' + prefix + '-fw-file">Custom .bin</label><input type="file" id="' + prefix + '-fw-file" accept=".bin,application/octet-stream" />' +
+      '<label>Erase entire flash</label><input type="checkbox" id="' + prefix + '-fw-erase" />' +
+      '<label>Reconnect after flash</label><input type="checkbox" id="' + prefix + '-fw-reconnect" checked />' +
+      '<label for="' + prefix + '-fw-baud">Flash speed</label><select class="input" id="' + prefix + '-fw-baud"><option value="115200" selected>115200 (Safe)</option><option value="460800">460800 (Fast)</option></select>' +
+      '</div>' +
+      '<p class="fw-hint">Leave erase off to keep key pictures and touch calibration. If the board does not enter the bootloader, hold BOOT on the ESP32 and press Flash ESP32 again. After flashing, save Wi-Fi credentials in Devices → Wi-Fi.</p>' +
+      '<div class="dropdown-actions" style="justify-content:flex-start;margin-top:16px">' +
+      '<button class="btn" id="' + prefix + '-fw-refresh">Refresh ports</button>' +
+      '<button class="btn primary" id="' + prefix + '-fw-flash">Flash ESP32</button>' +
+      '</div>' +
+      '<div class="fw-progress"><div class="fw-progress-bar"><span id="' + prefix + '-fw-bar"></span></div>' +
+      '<div class="fw-stage" id="' + prefix + '-fw-stage">Idle</div></div>' +
+      '<details class="fw-log"><summary>Flash log</summary><div class="serial-log" id="' + prefix + '-fw-log"></div></details>' +
+      '</div>';
+  }
+
+  async function bindFirmwareFlasher(root, prefix) {
+    const meta = root.querySelector('#' + prefix + '-fw-meta');
+    try {
+      const info = await invoke('firmware_info');
+      const m = info.manifest || {};
+      meta.innerHTML = '<dt>Firmware</dt><dd></dd><dt>Display</dt><dd></dd><dt>Size</dt><dd></dd><dt>MD5</dt><dd></dd><dt>Built</dt><dd></dd>';
+      meta.children[1].textContent = m.firmware || 'Wdeck Wi-Fi + USB v2';
+      meta.children[3].textContent = m.display || 'ILI9488 3.5" TFT';
+      meta.children[5].textContent = ((m.size || 0) / 1024).toFixed(0) + ' KB · ' + (m.file || '');
+      meta.children[7].textContent = m.md5 || '';
+      meta.children[9].textContent = m.built || '';
+    } catch (e) {
+      meta.innerHTML = '<dt>Bundled</dt><dd></dd>';
+      meta.children[1].textContent = String(e);
+    }
+    root.querySelector('#' + prefix + '-fw-refresh').onclick = async () => {
+      await refreshPorts();
+      const select = root.querySelector('#' + prefix + '-fw-port');
+      select.innerHTML = (state.ports || []).map((p) => '<option value="' + p.name + '"' + (p.name === state.pickedPort ? ' selected' : '') + '>' + p.name + '</option>').join('') || '<option value="">No serial ports found</option>';
+    };
+    root.querySelector('#' + prefix + '-fw-flash').onclick = async () => {
+      const port = root.querySelector('#' + prefix + '-fw-port').value.trim();
+      if (!port) { toast('Pick a serial port before flashing.'); return; }
+      const file = root.querySelector('#' + prefix + '-fw-file').files[0];
+      const button = root.querySelector('#' + prefix + '-fw-flash');
+      button.disabled = true;
+      state.flashLog = [];
+      updateFlashUi(prefix, { stage: 'disconnecting', percent: 1, message: 'Starting flash…', log: 'Starting flash on ' + port });
+      try {
+        const custom = file ? await readFileAsBase64(file) : null;
+        applyDeck(await invoke('flash_firmware', {
+          port,
+          eraseAll: root.querySelector('#' + prefix + '-fw-erase').checked,
+          reconnect: root.querySelector('#' + prefix + '-fw-reconnect').checked,
+          customBinBase64: custom,
+          flashBaud: Number(root.querySelector('#' + prefix + '-fw-baud').value) || 115200,
+        }));
+        toast('Firmware flashed');
+      } catch (e) {
+        const message = String(e);
+        const alreadyLogged = (state.flashLog || []).some((line) => String(line).includes(message));
+        updateFlashUi(prefix, { stage: 'error', percent: state.lastFlashPercent || 0, message, log: alreadyLogged ? null : message });
+        toast(message);
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+
+  function updateFlashUi(prefix, progress) {
+    const bar = $(prefix + '-fw-bar');
+    const stage = $(prefix + '-fw-stage');
+    const log = $(prefix + '-fw-log');
+    if (!bar || !stage) return;
+    if (typeof progress.percent === 'number') state.lastFlashPercent = progress.percent;
+    bar.style.width = Math.max(0, Math.min(100, progress.percent || 0)) + '%';
+    stage.textContent = (progress.stage || 'idle') + ' · ' + (progress.percent || 0) + '% · ' + (progress.message || '');
+    if (progress.log) {
+      state.flashLog = (state.flashLog || []).concat(progress.log);
+      if (log) log.textContent = state.flashLog.join('\n');
+    }
+  }
+
   function showView(view) {
     document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === view));
     const editor = view === 'editor';
@@ -594,6 +680,7 @@
     if (editor) return;
     const extra = $('view-extra');
     extra.innerHTML = '';
+    document.querySelector('.view-inner').classList.toggle('wide', view === 'firmware' || view === 'devices');
     const settings = (state.deck && state.deck.settings) || {};
     const integ = (state.deck && state.deck.integrations) || {};
     if (view === 'devices') {
@@ -625,7 +712,8 @@
         '<button class="btn" id="dev-wifi-status-btn">Refresh status</button>' +
         '<button class="btn" id="dev-wifi-save">Save / Provision</button>' +
         '<button class="btn" id="dev-wifi-clear">Clear Wi-Fi</button>' +
-        '</div><div class="serial-log" id="dev-log"></div>';
+        '</div>' + firmwareFlasherHtml('dev') +
+        '<div class="serial-log" id="dev-log"></div>';
       extra.querySelector('#dev-refresh').onclick = refreshPorts;
       extra.querySelector('#dev-connect').onclick = async () => {
         state.pickedPort = extra.querySelector('#dev-port').value.trim();
@@ -679,6 +767,7 @@
           toast(line);
         } catch (e) { toast(String(e)); }
       };
+      bindFirmwareFlasher(extra, 'dev');
       if (state.snapshot) extra.querySelector('#dev-log').textContent = (state.snapshot.logs || []).join('\n');
     } else if (view === 'layouts') {
       $('view-title').textContent = 'Layouts';
@@ -801,8 +890,9 @@
       };
     } else if (view === 'firmware') {
       $('view-title').textContent = 'Firmware and serial console';
-      $('view-text').textContent = 'Live Serial v2 log. Quick commands talk to the connected deck.';
-      extra.innerHTML = '<div class="dropdown-actions" style="justify-content:flex-start">' +
+      $('view-text').textContent = 'Flash the bundled Wi-Fi firmware, then use the live Serial v2 log.';
+      extra.innerHTML = firmwareFlasherHtml('fw') +
+        '<h2 class="section-title">Serial console</h2><div class="dropdown-actions" style="justify-content:flex-start;margin-top:12px">' +
         '<button class="btn" data-cmd="PING">Ping</button>' +
         '<button class="btn" data-cmd="CAPS">CAPS</button>' +
         '<button class="btn" data-cmd="HW_INFO">HW_INFO</button>' +
@@ -814,6 +904,7 @@
         '<div class="serial-log" id="console-log"></div>';
       extra.querySelectorAll('[data-cmd]').forEach((b) => b.onclick = () => invoke('send_serial', { line: b.dataset.cmd }).catch((e) => toast(String(e))));
       extra.querySelector('#console-send').onclick = () => invoke('send_serial', { line: extra.querySelector('#console-line').value }).catch((e) => toast(String(e)));
+      bindFirmwareFlasher(extra, 'fw');
       if (state.snapshot) extra.querySelector('#console-log').textContent = (state.snapshot.logs || []).join('\n');
     } else {
       $('view-title').textContent = 'About';
@@ -970,6 +1061,12 @@
     });
 
     document.querySelectorAll('.nav-btn').forEach((b) => b.addEventListener('click', () => showView(b.dataset.view)));
+
+    await listen('firmware-flash-progress', (ev) => {
+      const progress = ev.payload || {};
+      updateFlashUi('dev', progress);
+      updateFlashUi('fw', progress);
+    });
 
     await listen('host-snapshot', (ev) => {
       state.snapshot = ev.payload;

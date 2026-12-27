@@ -293,6 +293,11 @@ class HostLink : public Print {
 };
 HostLink Host;
 
+// Arduino inserts generated prototypes before the first function. These types are
+// used in later signatures, so they must be visible before hostUse().
+struct CalParams;
+struct KeyImage;
+
 void hostUse(HostChan chan) {
   hostRx = chan;
   hostReply = chan;
@@ -2508,7 +2513,7 @@ void serviceWifi() {
     if (!wifiServerUp) startTcpServer();
     if (!mdnsUp) startMdns();
     if (wifiServerUp) {
-      WiFiClient incoming = wifiServer.available();
+      WiFiClient incoming = wifiServer.accept();
       if (incoming) {
         if (wifiClient && wifiClient.connected()) wifiClient.stop();
         wifiClient = incoming;

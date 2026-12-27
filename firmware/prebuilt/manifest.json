@@ -1,0 +1,51 @@
+{
+  "chip": "ESP32",
+  "board": "ESP32 DevKit",
+  "variant": "ILI9488-TFT",
+  "display": "ILI9488 3.5\" TFT 480x320",
+  "firmware": "Wdeck Wi-Fi + USB v2",
+  "fqbn": "esp32:esp32:esp32:PartitionScheme=no_ota",
+  "partition_scheme": "no_ota",
+  "built": "2026-12-27",
+  "source_md5": "37920af43a8048b1f58f1334dec13ec0",
+  "file": "wdeck-ili9488-tft-wifi.bin",
+  "address": 4096,
+  "size": 1165552,
+  "md5": "b7c74f2dcc09c05d9c6f57fe2154f1c5",
+  "sha256": "bd92d660dd84f4cc83aefb9e01ab544904def59c0ee5bc0e7db77647ace5c79a",
+  "preserve": {
+    "nvs_offset": 36864,
+    "nvs_size": 20480,
+    "note": "Flash the listed segments, not a 0xFF-padded merged image, to keep NVS, LittleFS pictures and touch calibration."
+  },
+  "segments": [
+    {
+      "file": "bootloader.bin",
+      "address": 4096,
+      "size": 24992,
+      "md5": "68acc136fae0daa0e5605d8b014254a4",
+      "sha256": "47bbbfca119fe87190f63a67af9d85adff6433bcf3812ec92a9b9c9416a53ad1"
+    },
+    {
+      "file": "partitions.bin",
+      "address": 32768,
+      "size": 3072,
+      "md5": "3b828ca8091e009505b92adc75ccfbbf",
+      "sha256": "6a88d59601a83a16a19a08114b59d338324b8dec267d8b43e5d61ad56ec92102"
+    },
+    {
+      "file": "boot_app0.bin",
+      "address": 57344,
+      "size": 8192,
+      "md5": "e6327541e2dc394ca2c3b3280ac0f39f",
+      "sha256": "f94c5d786a7a8fab06ac5d10e33bf37711a6697636dc037559ea19cc410a17f0"
+    },
+    {
+      "file": "app.bin",
+      "address": 65536,
+      "size": 1104112,
+      "md5": "f61baea3d299ddd7cd62e13aafaf57cf",
+      "sha256": "dd881b3044fe583d218767fc3e7cae9272f0448e7879541e1c55206a455b5b08"
+    }
+  ]
+}
