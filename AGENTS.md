@@ -7,7 +7,7 @@ Single source of truth for coding agents working in this repository (Grok Build 
 - **Goal:** a cross-platform (**Windows + macOS**) clone of the official **Wdeck App** (host software for the Wdeck DIY ESP32 touch macropad) that matches its UX and visuals and stays **100% compatible with the stock Wdeck ESP32 firmware**.
 - **Stack:** **Tauri v2** + **Rust**.
   - `src-tauri/` — Rust backend: Tauri commands (IPC), `protocol/` (Wdeck Serial v2), `platform/` (OS integration), `device.rs` (port listing / probe), `transport.rs` (USB Serial and Wi-Fi TCP), `state.rs` (profile JSON).
-  - `firmware/` — ESP32 sketch (`wdeck_firmware.ino`) with USB Serial v2 plus optional Wi-Fi TCP.
+  - `firmware/` — ESP32 sketch (`wdeck_firmware.ino`) with USB Serial v2 plus optional Wi-Fi TCP. Prebuilt ILI9488 images live in `firmware/prebuilt/` and are flashed from the app with the `espflash` crate (`src-tauri/src/firmware.rs`).
   - `ui/` — static front-end (plain HTML/CSS/JS, no bundler). `tauri.conf.json` uses `frontendDist: "../ui"`, so there is no Node build step.
 - The previous GPUI skeleton was replaced by Tauri v2; do not reintroduce GPUI.
 
@@ -26,6 +26,7 @@ Source of truth for the wire format is the stock firmware (`wdeck_firmware.ino`)
 - Image formats: **85×85 RGB565 little-endian** raw, **`WDR\x01` RLE** compressed, or GIF (played by the firmware). Keep these constraints when adding converters.
 - Without a screen/touch panel the firmware boots into touch calibration; send **`CALIB_CANCEL`** over Serial to leave it (otherwise `IMG_BIN` answers `ERR_IMG_BIN:busy`).
 - The official app may hold the COM port; handle "port busy" gracefully.
+- Firmware flashing uses the ESP32 ROM bootloader over the same USB serial port. Disconnect any live Serial v2 session first. Default flashes write the program segments only (`0x1000`, `0x8000`, `0xE000`, `0x10000`) so NVS and LittleFS survive; a full erase is optional.
 
 ## Cross-platform rules
 
