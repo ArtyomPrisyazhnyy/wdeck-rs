@@ -91,10 +91,43 @@ fn fit_square(img: DynamicImage, size: u32) -> RgbaImage {
     canvas
 }
 
+fn fill_square(img: DynamicImage, size: u32) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let scale = (size as f32 / w as f32).max(size as f32 / h as f32);
+    let nw = ((w as f32 * scale).round() as u32).max(1);
+    let nh = ((h as f32 * scale).round() as u32).max(1);
+    let resized = img.resize_exact(nw, nh, FilterType::Triangle);
+    let x = nw.saturating_sub(size) / 2;
+    let y = nh.saturating_sub(size) / 2;
+    let cropped = resized
+        .crop_imm(x, y, size.min(nw).max(1), size.min(nh).max(1))
+        .to_rgba8();
+    if cropped.width() == size && cropped.height() == size {
+        cropped
+    } else {
+        let mut canvas = RgbaImage::from_pixel(size, size, Rgba([8, 8, 8, 255]));
+        image::imageops::overlay(&mut canvas, &cropped, 0, 0);
+        canvas
+    }
+}
+
 /// Encodes a still image as RGB565 or RLE, whichever is smaller.
 pub fn encode_still(bytes: &[u8]) -> Result<EncodedImage, ImageError> {
+    encode_still_with(bytes, false)
+}
+
+/// Album art fills the 85×85 key instead of letterboxing.
+pub fn encode_artwork(bytes: &[u8]) -> Result<EncodedImage, ImageError> {
+    encode_still_with(bytes, true)
+}
+
+fn encode_still_with(bytes: &[u8], fill: bool) -> Result<EncodedImage, ImageError> {
     let img = image::load_from_memory(bytes).map_err(|e| ImageError::Decode(e.to_string()))?;
-    let square = fit_square(img, KEY_W as u32);
+    let square = if fill {
+        fill_square(img, KEY_W as u32)
+    } else {
+        fit_square(img, KEY_W as u32)
+    };
     let raw = rgba_to_rgb565_le(&square);
     debug_assert_eq!(raw.len(), RAW_LEN);
     let payload = rle::maybe_compress(&raw, KEY_W, KEY_H);
@@ -393,5 +426,23 @@ mod tests {
     fn rgb565_red_is_little_endian_bytes() {
         let bytes = rgb565_le(255, 0, 0).to_le_bytes();
         assert_eq!(bytes, [0x00, 0xF8]);
+    }
+
+    #[test]
+    fn artwork_fills_the_key_tile() {
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(40, 20, Rgba([20, 180, 40, 255]));
+        let mut buf = Vec::new();
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+            .unwrap();
+        let encoded = encode_artwork(&buf).unwrap();
+        let raw = if encoded.bytes.starts_with(&rle::MAGIC) {
+            rle::decode_rgb565(&encoded.bytes).unwrap().2
+        } else {
+            encoded.bytes.clone()
+        };
+        let corner = u16::from_le_bytes([raw[0], raw[1]]);
+        assert_ne!(corner, rgb565_le(8, 8, 8), "album art should crop to fill the key");
     }
 }

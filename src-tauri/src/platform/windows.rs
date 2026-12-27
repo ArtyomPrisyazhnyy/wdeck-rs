@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    LaunchSpec, MediaKey, PlatformBackend, PlatformError, PlatformResult, VolumeStatus,
+    LaunchSpec, MediaKey, NowPlaying, PlatformBackend, PlatformError, PlatformResult, VolumeStatus,
 };
 
 #[derive(Debug, Default)]
@@ -134,6 +134,10 @@ impl PlatformBackend for WindowsBackend {
         tap_vk(vk, true)
     }
 
+    fn now_playing(&self) -> Option<NowPlaying> {
+        smtc_now_playing().ok().flatten()
+    }
+
     fn sleep_system(&self) -> PlatformResult<()> {
         unsafe {
             if SetSuspendState(false, true, false).as_bool() {
@@ -192,6 +196,44 @@ impl PlatformBackend for WindowsBackend {
             })
         })
     }
+}
+
+fn smtc_now_playing() -> windows::core::Result<Option<NowPlaying>> {
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    use windows::Storage::Streams::DataReader;
+
+    let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.get()?;
+    let session = manager.GetCurrentSession()?;
+    let props = session.TryGetMediaPropertiesAsync()?.get()?;
+    let title = props.Title()?.to_string();
+    let artist = props.Artist()?.to_string();
+    let playback = session.GetPlaybackInfo()?;
+    let playing = playback.PlaybackStatus()?
+        == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+    let mut artwork = Vec::new();
+    if let Ok(thumb) = props.Thumbnail() {
+        if let Ok(stream) = thumb.OpenReadAsync()?.get() {
+            let size = stream.Size()? as u32;
+            if size > 0 && size < 2_000_000 {
+                let reader = DataReader::CreateDataReader(&stream)?;
+                reader.LoadAsync(size)?.get()?;
+                artwork.resize(size as usize, 0);
+                reader.ReadBytes(&mut artwork)?;
+            }
+        }
+    }
+    if title.is_empty() && artwork.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(NowPlaying {
+        title,
+        artist,
+        artwork,
+        playing,
+    }))
 }
 
 fn wide(s: &str) -> Vec<u16> {

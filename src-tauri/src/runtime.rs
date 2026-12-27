@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter};
 use crate::actions::{ActionEngine, ActionOutcome};
 use crate::device;
 use crate::integrations::{IntegrationStatus, Integrations};
-use crate::platform::{self, PlatformBackend};
+use crate::platform::{self, NowPlaying, PlatformBackend};
 use crate::protocol::{self, Caps, Command, DeviceEvent, Rgb};
 use crate::protocol::image::{self, EncodedImage};
 use crate::state::{
@@ -29,6 +29,7 @@ pub struct LiveKey {
     pub label: Option<String>,
     pub level: Option<u8>,
     pub muted: bool,
+    pub artwork: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -53,6 +54,8 @@ pub struct Host {
     force_resend: bool,
     last_render: String,
     last_autoswitch: Instant,
+    now_playing_art: Option<EncodedImage>,
+    now_playing_stamp: String,
 }
 
 pub type SharedHost = Arc<Mutex<Host>>;
@@ -75,6 +78,8 @@ impl Host {
             force_resend: false,
             last_render: String::new(),
             last_autoswitch: Instant::now() - Duration::from_secs(2),
+            now_playing_art: None,
+            now_playing_stamp: String::new(),
         }
     }
 
@@ -319,12 +324,12 @@ impl Host {
         if !self.status.connected || self.status.calibrating {
             return Ok(());
         }
-        let page = self.state.current_page.clone();
-        let keys = self.state.config.page_keys(&page);
-        let fingerprint = format!("{page}:{:?}:{}", keys, self.force_resend);
+        let fingerprint = self.deck_fingerprint();
         if fingerprint == self.last_render && !self.force_resend {
             return Ok(());
         }
+        let page = self.state.current_page.clone();
+        let keys = self.state.config.page_keys(&page);
         self.send_command(Command::Clr)?;
         let settings = self.state.config.settings();
         self.send_command(Command::Bright(settings.brightness))?;
@@ -362,7 +367,12 @@ impl Host {
                             key.image_path().map(str::to_owned),
                         )
                     };
-                    let encoded = self.prepare_image(encode_key_image(image.as_deref(), &key.kind, &color, &title));
+                    let encoded = self.prepare_image(self.encode_key_art(
+                        image.as_deref(),
+                        &key.kind,
+                        &color,
+                        &title,
+                    ));
                     keep_ids.push(encoded.img_id.clone());
                     self.ensure_uploaded(&encoded)?;
                     let rgb = Rgb::from_hex(&color);
@@ -478,6 +488,14 @@ impl Host {
             if generated.img_id == img_id {
                 return self.ensure_uploaded_force(&generated);
             }
+            if key.kind == "spot_play" {
+                if let Some(art) = self.now_playing_art.clone() {
+                    let art = self.prepare_image(art);
+                    if art.img_id == img_id {
+                        return self.ensure_uploaded_force(&art);
+                    }
+                }
+            }
             let alt = key.toggle_b();
             let generated_b = self.prepare_image(image::encode_generated(&alt.kind, &alt.color, &alt.title));
             if generated_b.img_id == img_id {
@@ -544,17 +562,18 @@ impl Host {
         }
     }
 
-    pub fn maybe_autoswitch(&mut self) {
+    pub fn maybe_autoswitch(&mut self) -> bool {
         if self.last_autoswitch.elapsed() < Duration::from_millis(800) {
-            return;
+            return false;
         }
         self.last_autoswitch = Instant::now();
         self.refresh_live_integrations();
+        let art_changed = self.refresh_now_playing();
         if !self.state.config.auto_switch_enabled() {
-            return;
+            return art_changed;
         }
         let Ok(Some(app)) = self.backend.active_app() else {
-            return;
+            return art_changed;
         };
         let app_l = app.to_ascii_lowercase();
         for (page, value) in self.state.config.auto_profiles() {
@@ -565,9 +584,135 @@ impl Host {
                         self.state.page_stack.clear();
                         let _ = self.render_deck();
                     }
-                    return;
+                    return true;
                 }
             }
+        }
+        art_changed
+    }
+
+    fn encode_key_art(&self, path: Option<&str>, kind: &str, color: &str, title: &str) -> EncodedImage {
+        if kind == "spot_play" {
+            if let Some(art) = &self.now_playing_art {
+                return art.clone();
+            }
+        }
+        encode_key_image(path, kind, color, title)
+    }
+
+    fn refresh_now_playing(&mut self) -> bool {
+        let page_has_play = self
+            .state
+            .config
+            .page_keys(&self.state.current_page)
+            .into_iter()
+            .flatten()
+            .any(|key| key.kind == "spot_play");
+        if !page_has_play {
+            if self.now_playing_art.is_none() && self.now_playing_stamp.is_empty() {
+                return false;
+            }
+            self.now_playing_art = None;
+            self.now_playing_stamp.clear();
+            self.clear_play_live();
+            return true;
+        }
+        let info = self.backend.now_playing();
+        let stamp = now_playing_stamp(info.as_ref());
+        if stamp == self.now_playing_stamp {
+            return false;
+        }
+        self.now_playing_stamp = stamp;
+        self.now_playing_art = info.as_ref().and_then(|now| {
+            if now.artwork.is_empty() {
+                None
+            } else {
+                image::encode_artwork(&now.artwork).ok()
+            }
+        });
+        self.apply_play_live(info.as_ref());
+        // Play/pause and track changes must not CLR the deck or re-upload every icon.
+        let _ = self.refresh_play_keys();
+        true
+    }
+
+    fn deck_fingerprint(&self) -> String {
+        let page = &self.state.current_page;
+        let keys = self.state.config.page_keys(page);
+        format!(
+            "{page}:{:?}:{}:{}",
+            keys, self.force_resend, self.now_playing_stamp
+        )
+    }
+
+    fn refresh_play_keys(&mut self) -> Result<(), String> {
+        if !self.status.connected || self.status.calibrating {
+            return Ok(());
+        }
+        let page = self.state.current_page.clone();
+        let keys = self.state.config.page_keys(&page);
+        for (i, key) in keys.iter().enumerate() {
+            let Some(key) = key else { continue };
+            if key.kind != "spot_play" {
+                continue;
+            }
+            let id = i as u8;
+            let title = live_title(self.live.get(i), key);
+            let encoded = self.prepare_image(self.encode_key_art(
+                key.image_path(),
+                &key.kind,
+                &key.color,
+                &title,
+            ));
+            self.ensure_uploaded(&encoded)?;
+            let rgb = Rgb::from_hex(&key.color);
+            let cmd = if encoded.gif {
+                Command::BtnGif {
+                    id,
+                    color: rgb,
+                    img_id: encoded.img_id,
+                    text: title,
+                }
+            } else {
+                Command::BtnImg {
+                    id,
+                    color: rgb,
+                    img_id: encoded.img_id,
+                    text: title,
+                }
+            };
+            self.send_command(cmd)?;
+        }
+        self.last_render = self.deck_fingerprint();
+        Ok(())
+    }
+
+    fn apply_play_live(&mut self, info: Option<&NowPlaying>) {
+        let page = self.state.current_page.clone();
+        for (i, key) in self.state.config.page_keys(&page).into_iter().enumerate() {
+            let Some(key) = key else { continue };
+            if key.kind != "spot_play" {
+                continue;
+            }
+            let Some(live) = self.live.get_mut(i) else { continue };
+            match info {
+                Some(now) if !now.artwork.is_empty() || !now.title.is_empty() => {
+                    live.artwork = artwork_data_url(&now.artwork);
+                    if !now.title.is_empty() {
+                        live.label = Some(now.title.clone());
+                    }
+                }
+                _ => {
+                    live.artwork = None;
+                    live.label = None;
+                }
+            }
+        }
+    }
+
+    fn clear_play_live(&mut self) {
+        for live in &mut self.live {
+            live.artwork = None;
         }
     }
 }
@@ -576,6 +721,39 @@ fn live_title(live: Option<&LiveKey>, key: &KeyConfig) -> String {
     live.and_then(|l| l.label.clone())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| key.title.clone())
+}
+
+fn now_playing_stamp(info: Option<&NowPlaying>) -> String {
+    match info {
+        Some(now) => format!(
+            "{}|{}|{}",
+            now.title,
+            now.artist,
+            image::image_id_for(&now.artwork, false)
+        ),
+        None => String::new(),
+    }
+}
+
+fn artwork_data_url(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else if bytes.len() > 12 && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/jpeg"
+    };
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+    ))
 }
 
 fn encode_key_image(path: Option<&str>, kind: &str, color: &str, title: &str) -> EncodedImage {
@@ -603,6 +781,44 @@ fn sanitize_filename(name: &str) -> String {
         .collect()
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn play_pause_does_not_change_now_playing_stamp() {
+        let mut now = NowPlaying {
+            title: "Track".into(),
+            artist: "Artist".into(),
+            artwork: vec![1, 2, 3, 4],
+            playing: true,
+        };
+        let playing = now_playing_stamp(Some(&now));
+        now.playing = false;
+        assert_eq!(playing, now_playing_stamp(Some(&now)));
+    }
+
+    #[test]
+    fn track_change_updates_now_playing_stamp() {
+        let first = NowPlaying {
+            title: "One".into(),
+            artist: "Artist".into(),
+            artwork: vec![1, 2, 3],
+            playing: true,
+        };
+        let second = NowPlaying {
+            title: "Two".into(),
+            artist: "Artist".into(),
+            artwork: vec![9, 8, 7],
+            playing: true,
+        };
+        assert_ne!(
+            now_playing_stamp(Some(&first)),
+            now_playing_stamp(Some(&second))
+        );
+    }
+}
+
 pub fn spawn_event_loop(app: AppHandle, host: SharedHost, rx: Receiver<DeviceToHost>) {
     thread::Builder::new()
         .name("wdeck-events".into())
@@ -616,7 +832,7 @@ pub fn spawn_event_loop(app: AppHandle, host: SharedHost, rx: Receiver<DeviceToH
                                 Err(_) => break,
                             };
                             let name = guard.handle_device(msg);
-                            guard.maybe_autoswitch();
+                            let _ = guard.maybe_autoswitch();
                             let snap = guard.snapshot();
                             (name, snap)
                         };
@@ -627,7 +843,11 @@ pub fn spawn_event_loop(app: AppHandle, host: SharedHost, rx: Receiver<DeviceToH
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => {
                         if let Ok(mut guard) = host.lock() {
-                            guard.maybe_autoswitch();
+                            if guard.maybe_autoswitch() {
+                                let snap = guard.snapshot();
+                                drop(guard);
+                                let _ = app.emit("host-snapshot", &snap);
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,

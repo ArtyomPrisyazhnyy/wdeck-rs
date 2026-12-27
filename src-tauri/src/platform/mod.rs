@@ -45,6 +45,15 @@ pub struct VolumeStatus {
     pub muted: bool,
 }
 
+/// Current media session used by the Play key album-art tile.
+#[derive(Clone, Debug, Default)]
+pub struct NowPlaying {
+    pub title: String,
+    pub artist: String,
+    pub artwork: Vec<u8>,
+    pub playing: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LaunchSpec {
     pub target: String,
@@ -90,6 +99,10 @@ pub trait PlatformBackend: Send + Sync {
     fn toggle_system_mute(&self) -> PlatformResult<VolumeStatus>;
     fn cycle_audio_output(&self) -> PlatformResult<String>;
     fn media_key(&self, key: MediaKey) -> PlatformResult<()>;
+    /// Album art and track info for whatever is playing, if the OS exposes it.
+    fn now_playing(&self) -> Option<NowPlaying> {
+        None
+    }
     fn sleep_system(&self) -> PlatformResult<()>;
     fn shutdown_system(&self) -> PlatformResult<()>;
 

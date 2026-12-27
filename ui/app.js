@@ -226,23 +226,37 @@
     $('actions-empty').hidden = shown > 0;
   }
 
-  function keyInner(key) {
+  function liveFor(index) {
+    const live = state.snapshot && state.snapshot.live;
+    return live && live[index] ? live[index] : null;
+  }
+
+  function keyInner(key, live) {
     if (!key) return '<span class="key-plus">+</span>';
     const a = ACTIONS.get(key.type);
-    const title = (key.title || '').replace(/\|/g, '\n');
-    return '<div class="key-content"><span class="key-icon">' + icon(a ? a.icon : 'keyboard') + '</span>' +
+    const title = ((live && live.label) || key.title || '').replace(/\|/g, '\n');
+    const art = live && live.artwork && key.type === 'spot_play'
+      ? '<img class="art" src="' + live.artwork + '" alt="" draggable="false" />'
+      : icon(a ? a.icon : 'keyboard');
+    return '<div class="key-content"><span class="key-icon">' + art + '</span>' +
       (title ? '<span class="key-title"></span>' : '') + '</div>';
   }
 
-  function paintKey(el, key) {
-    el.innerHTML = keyInner(key);
+  function paintKey(el, key, index) {
+    const live = liveFor(index);
+    el.innerHTML = keyInner(key, live);
     el.classList.toggle('empty', !key);
+    el.classList.toggle('has-art', !!(key && key.type === 'spot_play' && live && live.artwork));
     if (key) {
       el.style.setProperty('--cell-color', key.color || 'var(--border)');
       const t = el.querySelector('.key-title');
-      if (t) t.textContent = (key.title || '').replace(/\|/g, '\n');
+      if (t) t.textContent = ((live && live.label) || key.title || '').replace(/\|/g, '\n');
+      el.dataset.art = (live && live.artwork) || '';
+      el.dataset.label = ((live && live.label) || key.title || '');
     } else {
       el.style.removeProperty('--cell-color');
+      el.dataset.art = '';
+      el.dataset.label = '';
     }
   }
 
@@ -269,7 +283,7 @@
       }
     }
     Array.from(grid.children).forEach((el, i) => {
-      paintKey(el, page ? page.keys[i] : null);
+      paintKey(el, page ? page.keys[i] : null, i);
       el.classList.toggle('active', state.deck && state.deck.selected_key === i);
     });
   }
@@ -278,9 +292,15 @@
     const live = state.snapshot && state.snapshot.live;
     const grid = $('grid');
     if (!live || !grid.children.length) return;
+    const page = currentPage();
     Array.from(grid.children).forEach((el, i) => {
       el.classList.toggle('pressed', !!(live[i] && live[i].pressed));
-      if (live[i] && live[i].label) {
+      const key = page ? page.keys[i] : null;
+      if (key && key.type === 'spot_play') {
+        const art = (live[i] && live[i].artwork) || '';
+        const label = ((live[i] && live[i].label) || key.title || '');
+        if (el.dataset.art !== art || el.dataset.label !== label) paintKey(el, key, i);
+      } else if (live[i] && live[i].label) {
         const t = el.querySelector('.key-title');
         if (t) t.textContent = live[i].label;
       }
