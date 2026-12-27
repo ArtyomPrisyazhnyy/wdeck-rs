@@ -137,8 +137,13 @@
                       <span class="color-wrap"><input type="color" id="f-color-picker" /></span>
                       <input type="text" id="f-color" class="input mono" placeholder="#HEX" spellcheck="false" maxlength="7" />
                     </div>
-                    <div class="ki-label">Text on the key</div>
+                    <div class="ki-label">Text on the key <small>(use | for a second line)</small></div>
                     <input type="text" id="f-title" class="input" placeholder="Title" spellcheck="false" />
+                    <div class="ki-label">Picture</div>
+                    <div class="file-row">
+                      <input type="file" id="f-image" accept="image/png,image/jpeg,image/gif,image/webp" />
+                      <button class="btn" id="btn-reset-image" type="button">Reset</button>
+                    </div>
                   </div>
                 </div>
               </section>
@@ -152,6 +157,43 @@
                   <div class="field" id="field-value">
                     <div class="ki-label" id="f-value-label">What it does</div>
                     <input type="text" id="f-value" class="input" placeholder="Enter a value" spellcheck="false" />
+                    <button class="btn" id="btn-record-hotkey" type="button" hidden>Record shortcut</button>
+                  </div>
+                  <div class="field" id="field-args" hidden>
+                    <div class="ki-label">Arguments</div>
+                    <input type="text" id="f-args" class="input" placeholder="Optional arguments" spellcheck="false" />
+                  </div>
+                  <div class="field" id="field-cwd" hidden>
+                    <div class="ki-label">Working directory</div>
+                    <input type="text" id="f-cwd" class="input" placeholder="Optional folder" spellcheck="false" />
+                  </div>
+                  <div class="field" id="field-method" hidden>
+                    <div class="ki-label">HTTP method (blank opens the URL)</div>
+                    <select id="f-method" class="input">
+                      <option value="">Open in browser</option>
+                      <option>GET</option><option>POST</option><option>PUT</option><option>PATCH</option><option>DELETE</option>
+                    </select>
+                  </div>
+                  <div class="field" id="field-body" hidden>
+                    <div class="ki-label">JSON body</div>
+                    <textarea id="f-body" class="input area" placeholder="{}"></textarea>
+                  </div>
+                  <div class="field wide" id="field-steps" hidden>
+                    <div class="ki-label">Multi-Action steps</div>
+                    <div id="steps-editor"></div>
+                    <button class="btn" id="btn-add-step" type="button">Add step</button>
+                  </div>
+                  <div class="field wide" id="field-toggle" hidden>
+                    <div class="ki-label">State B (on)</div>
+                    <input type="text" id="f-title-b" class="input" placeholder="Title when on" />
+                    <input type="text" id="f-value-b" class="input" placeholder="Action value when on" />
+                    <input type="color" id="f-color-b" />
+                    <input type="file" id="f-image-b" accept="image/png,image/jpeg,image/gif,image/webp" />
+                  </div>
+                  <div class="field wide" id="field-long" hidden>
+                    <div class="ki-label">Long press</div>
+                    <select id="f-long-type" class="input"></select>
+                    <input type="text" id="f-long-value" class="input" placeholder="Long-press value" />
                   </div>
                 </div>
               </section>
@@ -172,6 +214,7 @@
   </div>
 
   <div class="toast" id="toast" hidden></div>
+  <div class="drag-ghost" id="drag-ghost" hidden></div>
   <script src="app.js"></script>
 </body>
 </html>
