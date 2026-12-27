@@ -4,6 +4,7 @@
 //! `boot_app0`, app) and leaves NVS plus the LittleFS picture store alone
 //! unless the user asks for a full chip erase.
 
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -11,7 +12,8 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub const FLASH_BAUD: u32 = 460_800;
+pub const FLASH_BAUD: u32 = 115_200;
+pub const FLASH_BAUD_FAST: u32 = 460_800;
 pub const CONNECT_BAUD: u32 = 115_200;
 pub const PROGRAM_ORIGIN: u32 = 0x1000;
 pub const NVS_OFFSET: u32 = 0x9000;
@@ -124,6 +126,13 @@ pub struct FlashPlan {
     pub label: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct FlashFail {
+    pub summary: String,
+    pub detail: String,
+    pub percent: u8,
+}
+
 pub fn bundled_manifest() -> Result<FirmwareManifest, String> {
     parse_manifest(MANIFEST_JSON)
 }
@@ -208,13 +217,17 @@ fn validate_bundled(manifest: &FirmwareManifest) -> Result<(), String> {
     }
     for (segment, (file, address, bytes)) in manifest.segments.iter().zip(expected) {
         if segment.file != file || segment.address != address {
-            return Err(format!("bundled segment {file} does not match the manifest"));
+            return Err(format!(
+                "bundled segment {file} does not match the manifest"
+            ));
         }
         if segment.size != bytes.len() as u64 {
             return Err(format!("bundled {file} size does not match the manifest"));
         }
         if sha256_hex(bytes) != segment.sha256 {
-            return Err(format!("bundled {file} checksum does not match the manifest"));
+            return Err(format!(
+                "bundled {file} checksum does not match the manifest"
+            ));
         }
     }
     if manifest.size != MERGED.len() as u64 {
@@ -280,7 +293,8 @@ pub fn friendly_flash_error(raw: &str) -> String {
         || lower.contains("sync")
         || lower.contains("wrong boot mode")
     {
-        return "Could not enter bootloader — hold the BOOT button on the ESP32 and try again.".into();
+        return "Could not enter bootloader — hold the BOOT button on the ESP32 and try again."
+            .into();
     }
     if lower.contains("no such file")
         || lower.contains("not found")
@@ -290,6 +304,53 @@ pub fn friendly_flash_error(raw: &str) -> String {
         return format!("Serial port not found: {raw}");
     }
     raw.to_string()
+}
+
+pub fn normalize_flash_baud(baud: u32) -> Result<u32, String> {
+    match baud {
+        FLASH_BAUD | FLASH_BAUD_FAST => Ok(baud),
+        other => Err(format!(
+            "unsupported flash baud {other}; use {FLASH_BAUD} (safe) or {FLASH_BAUD_FAST} (fast)"
+        )),
+    }
+}
+
+pub fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut lines = vec![format!("{err}"), format!("{err:?}")];
+    let mut source = err.source();
+    while let Some(cause) = source {
+        lines.push(format!("caused by: {cause}"));
+        lines.push(format!("caused by: {cause:?}"));
+        source = cause.source();
+    }
+    lines.join("\n")
+}
+
+fn fail_from_espflash(err: espflash::Error, percent: u8) -> FlashFail {
+    let top = err.to_string();
+    FlashFail {
+        summary: friendly_flash_error(&top),
+        detail: format_error_chain(&err),
+        percent,
+    }
+}
+
+fn fail_from_message(message: impl Into<String>, percent: u8) -> FlashFail {
+    let detail = message.into();
+    FlashFail {
+        summary: friendly_flash_error(&detail),
+        detail,
+        percent,
+    }
+}
+
+fn pad_flash_segment(data: &[u8]) -> Vec<u8> {
+    let mut padded = data.to_vec();
+    let rem = padded.len() % 4;
+    if rem != 0 {
+        padded.extend(std::iter::repeat_n(0xFF, 4 - rem));
+    }
+    padded
 }
 
 pub struct FlashGuard;
@@ -312,18 +373,30 @@ impl Drop for FlashGuard {
     }
 }
 
-pub fn flash_plan<F>(port: &str, plan: &FlashPlan, mut emit: F) -> Result<(), String>
+pub fn flash_plan<F>(
+    port: &str,
+    plan: &FlashPlan,
+    flash_baud: u32,
+    mut emit: F,
+) -> Result<(), FlashFail>
 where
     F: FnMut(FlashProgress),
 {
+    let flash_baud = normalize_flash_baud(flash_baud).map_err(|e| fail_from_message(e, 0))?;
+    let last_percent = Cell::new(5u8);
+    let mut emit_progress = |progress: FlashProgress| {
+        last_percent.set(progress.percent);
+        emit(progress);
+    };
+
     emit_stage(
-        &mut emit,
+        &mut emit_progress,
         FlashStage::Connecting,
         5,
         format!("Opening {port} at {CONNECT_BAUD} baud"),
     );
 
-    let serial = open_native(port)?;
+    let serial = open_native(port).map_err(|e| fail_from_message(e, last_percent.get()))?;
     let port_info = usb_info(port);
     let connection = espflash::connection::Connection::new(
         serial,
@@ -334,7 +407,7 @@ where
     );
 
     emit_stage(
-        &mut emit,
+        &mut emit_progress,
         FlashStage::Syncing,
         12,
         "Syncing with the ESP32 bootloader".into(),
@@ -346,37 +419,45 @@ where
         true,
         false,
         Some(espflash::target::Chip::Esp32),
-        Some(FLASH_BAUD),
+        Some(flash_baud),
     )
-    .map_err(|e| friendly_flash_error(&e.to_string()))?;
+    .map_err(|e| fail_from_espflash(e, last_percent.get()))?;
+
+    emit_progress(FlashProgress {
+        stage: FlashStage::Syncing,
+        percent: 14,
+        message: format!("Flash baud {flash_baud}"),
+        log: Some(format!("Flash baud {flash_baud}")),
+    });
 
     let chip = flasher.chip();
     if chip != espflash::target::Chip::Esp32 {
-        return Err(format!(
-            "This is an {chip:?}. The Wdeck firmware is built for the classic ESP32 (DevKit V1)."
+        return Err(fail_from_message(
+            format!(
+                "This is an {chip:?}. The Wdeck firmware is built for the classic ESP32 (DevKit V1)."
+            ),
+            last_percent.get(),
         ));
     }
-    emit(
-        FlashProgress {
-            stage: FlashStage::Syncing,
-            percent: 15,
-            message: format!("Connected to {chip:?}"),
-            log: Some(format!("Chip: {chip:?}")),
-        },
-    );
+    emit_progress(FlashProgress {
+        stage: FlashStage::Syncing,
+        percent: 15,
+        message: format!("Connected to {chip:?}"),
+        log: Some(format!("Chip: {chip:?}")),
+    });
 
     if plan.erase_all {
         emit_stage(
-            &mut emit,
+            &mut emit_progress,
             FlashStage::Erasing,
             18,
             "Erasing the entire flash. Pictures and touch calibration will be cleared.".into(),
         );
         flasher
             .erase_flash()
-            .map_err(|e| friendly_flash_error(&e.to_string()))?;
+            .map_err(|e| fail_from_espflash(e, last_percent.get()))?;
     } else {
-        emit(FlashProgress {
+        emit_progress(FlashProgress {
             stage: FlashStage::Writing,
             percent: 18,
             message: "Keeping NVS, pictures and touch calibration".into(),
@@ -386,36 +467,50 @@ where
         });
     }
 
-    let total: usize = plan.segments.iter().map(|(_, data)| data.len()).sum();
-    let mut written_before = 0usize;
-    for (address, data) in &plan.segments {
-        emit(
-            FlashProgress {
-                stage: FlashStage::Writing,
-                percent: write_percent(written_before, total),
-                message: format!("Writing {} bytes at {address:#x}", data.len()),
-                log: Some(format!("Write {address:#x} ({} bytes)", data.len())),
-            },
-        );
-        let mut progress = SegmentProgress {
-            emit: &mut emit,
-            written_before,
-            total,
-        };
-        flasher
-            .write_bin_to_flash(*address, data, &mut progress)
-            .map_err(|e| friendly_flash_error(&e.to_string()))?;
-        written_before += data.len();
+    // `write_bin_to_flash` finishes the flash session and reboots after every
+    // call. Write every program segment in one `write_bins_to_flash` session.
+    let padded: Vec<(u32, Vec<u8>)> = plan
+        .segments
+        .iter()
+        .map(|(address, data)| (*address, pad_flash_segment(data)))
+        .collect();
+    let total: usize = padded.iter().map(|(_, data)| data.len()).sum();
+    for (address, data) in &padded {
+        emit_progress(FlashProgress {
+            stage: FlashStage::Writing,
+            percent: last_percent.get().max(18),
+            message: format!("Writing {} bytes at {address:#x}", data.len()),
+            log: Some(format!("Write {address:#x} ({} bytes)", data.len())),
+        });
     }
+    let segments: Vec<espflash::image_format::Segment<'_>> = padded
+        .iter()
+        .map(|(address, data)| espflash::image_format::Segment::new(*address, data))
+        .collect();
+    let mut progress = SegmentProgress {
+        emit: &mut emit_progress,
+        last_percent: &last_percent,
+        segments: padded
+            .iter()
+            .map(|(address, data)| (*address, data.len()))
+            .collect(),
+        completed_bytes: 0,
+        current_addr: 0,
+        current_blocks: 0,
+        total,
+    };
+    flasher
+        .write_bins_to_flash(&segments, &mut progress)
+        .map_err(|e| fail_from_espflash(e, last_percent.get()))?;
 
     emit_stage(
-        &mut emit,
+        &mut emit_progress,
         FlashStage::Verifying,
         92,
         "Flash write verified".into(),
     );
     emit_stage(
-        &mut emit,
+        &mut emit_progress,
         FlashStage::Resetting,
         96,
         format!("Restarting the ESP32 after flashing {}", plan.label),
@@ -423,7 +518,7 @@ where
     flasher
         .connection()
         .reset()
-        .map_err(|e| friendly_flash_error(&e.to_string()))?;
+        .map_err(|e| fail_from_espflash(e, last_percent.get()))?;
     Ok(())
 }
 
@@ -452,8 +547,45 @@ where
     F: FnMut(FlashProgress),
 {
     emit: &'a mut F,
-    written_before: usize,
+    last_percent: &'a Cell<u8>,
+    segments: Vec<(u32, usize)>,
+    completed_bytes: usize,
+    current_addr: u32,
+    current_blocks: usize,
     total: usize,
+}
+
+impl<F> SegmentProgress<'_, F>
+where
+    F: FnMut(FlashProgress),
+{
+    fn segment_size(&self, addr: u32) -> usize {
+        self.segments
+            .iter()
+            .find(|(segment_addr, _)| *segment_addr == addr)
+            .map(|(_, size)| *size)
+            .unwrap_or(0)
+    }
+
+    fn written_bytes(&self, blocks_done: usize) -> usize {
+        let size = self.segment_size(self.current_addr);
+        if self.current_blocks == 0 {
+            return self.completed_bytes;
+        }
+        let frac = (blocks_done.min(self.current_blocks) as f32) / (self.current_blocks as f32);
+        self.completed_bytes + ((size as f32) * frac).round() as usize
+    }
+
+    fn emit_write(&mut self, written: usize, message: String, log: Option<String>) {
+        let percent = write_percent(written, self.total);
+        self.last_percent.set(percent);
+        (self.emit)(FlashProgress {
+            stage: FlashStage::Writing,
+            percent,
+            message,
+            log,
+        });
+    }
 }
 
 impl<F> espflash::target::ProgressCallbacks for SegmentProgress<'_, F>
@@ -461,44 +593,57 @@ where
     F: FnMut(FlashProgress),
 {
     fn init(&mut self, addr: u32, total: usize) {
-        (self.emit)(FlashProgress {
-            stage: FlashStage::Writing,
-            percent: write_percent(self.written_before, self.total),
-            message: format!("Writing {total} bytes at {addr:#x}"),
-            log: None,
-        });
+        self.current_addr = addr;
+        self.current_blocks = total;
+        let size = self.segment_size(addr);
+        self.emit_write(
+            self.completed_bytes,
+            format!("Writing {size} bytes at {addr:#x}"),
+            None,
+        );
     }
 
     fn update(&mut self, current: usize) {
-        (self.emit)(FlashProgress {
-            stage: FlashStage::Writing,
-            percent: write_percent(self.written_before + current, self.total),
-            message: format!(
+        let written = self.written_bytes(current);
+        self.emit_write(
+            written,
+            format!(
                 "Writing {} of {} KB",
-                (self.written_before + current) / 1024,
+                written / 1024,
                 self.total.div_ceil(1024)
             ),
-            log: None,
-        });
+            None,
+        );
     }
 
     fn verifying(&mut self) {
+        let percent = 91;
+        self.last_percent.set(percent);
         (self.emit)(FlashProgress {
             stage: FlashStage::Verifying,
-            percent: 91,
-            message: "Verifying flash checksum".into(),
-            log: Some("Verifying flash checksum".into()),
+            percent,
+            message: format!("Verifying flash checksum at {:#x}", self.current_addr),
+            log: Some(format!(
+                "Verifying flash checksum at {:#x}",
+                self.current_addr
+            )),
         });
     }
 
     fn finish(&mut self, skipped: bool) {
+        self.completed_bytes += self.segment_size(self.current_addr);
         if skipped {
-            (self.emit)(FlashProgress {
-                stage: FlashStage::Writing,
-                percent: write_percent(self.written_before, self.total),
-                message: "Segment already matched flash and was skipped".into(),
-                log: Some("Segment skipped (already up to date)".into()),
-            });
+            self.emit_write(
+                self.completed_bytes,
+                "Segment already matched flash and was skipped".into(),
+                Some("Segment skipped (already up to date)".into()),
+            );
+        } else {
+            self.emit_write(
+                self.completed_bytes,
+                format!("Wrote {:#x}", self.current_addr),
+                None,
+            );
         }
     }
 }
@@ -538,9 +683,7 @@ fn open_native(port: &str) -> Result<espflash::connection::Port, String> {
             }
         }
     }
-    Err(friendly_flash_error(&format!(
-        "cannot open {port} for flashing: {last}"
-    )))
+    Err(format!("cannot open {port} for flashing: {last}"))
 }
 
 /// Decode a user-selected `.bin` sent from the UI as base64.
@@ -592,8 +735,11 @@ mod tests {
 
     #[test]
     fn custom_image_requires_esp_magic() {
-        let err = custom_plan(vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], false)
-            .unwrap_err();
+        let err = custom_plan(
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            false,
+        )
+        .unwrap_err();
         assert!(err.contains("0xE9"));
     }
 
@@ -636,10 +782,56 @@ mod tests {
     fn nvs_region_is_not_a_program_segment() {
         let plan = bundled_plan(false).unwrap();
         for (address, data) in plan.segments {
-            let end = address + data.len() as u32;
+            let padded = pad_flash_segment(&data);
+            let end = address + padded.len() as u32;
             let overlaps_nvs = address < NVS_OFFSET + NVS_SIZE && end > NVS_OFFSET;
             assert!(!overlaps_nvs, "segment {address:#x} overlaps NVS");
             assert!(end <= LITTLEFS_OFFSET);
         }
+    }
+
+    #[test]
+    fn default_flash_baud_is_safe_115200() {
+        assert_eq!(FLASH_BAUD, 115_200);
+        assert_eq!(normalize_flash_baud(115_200).unwrap(), 115_200);
+        assert_eq!(normalize_flash_baud(460_800).unwrap(), 460_800);
+        assert!(normalize_flash_baud(921_600).is_err());
+    }
+
+    #[test]
+    fn pad_flash_segment_aligns_to_four_bytes() {
+        assert_eq!(pad_flash_segment(&[1, 2, 3]).len(), 4);
+        assert_eq!(pad_flash_segment(&[1, 2, 3, 4]).len(), 4);
+        assert_eq!(*pad_flash_segment(&[1, 2, 3]).last().unwrap(), 0xFF);
+    }
+
+    #[test]
+    fn error_chain_includes_debug_and_sources() {
+        #[derive(Debug)]
+        struct Inner;
+        impl std::fmt::Display for Inner {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "Timeout(FlashDeflData)")
+            }
+        }
+        impl std::error::Error for Inner {}
+
+        #[derive(Debug)]
+        struct Outer(Inner);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "Communication error while flashing device")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+
+        let text = format_error_chain(&Outer(Inner));
+        assert!(text.contains("Communication error while flashing device"));
+        assert!(text.contains("caused by: Timeout(FlashDeflData)"));
+        assert!(text.contains("Outer"));
     }
 }

@@ -26,7 +26,7 @@ Source of truth for the wire format is the stock firmware (`wdeck_firmware.ino`)
 - Image formats: **85×85 RGB565 little-endian** raw, **`WDR\x01` RLE** compressed, or GIF (played by the firmware). Keep these constraints when adding converters.
 - Without a screen/touch panel the firmware boots into touch calibration; send **`CALIB_CANCEL`** over Serial to leave it (otherwise `IMG_BIN` answers `ERR_IMG_BIN:busy`).
 - The official app may hold the COM port; handle "port busy" gracefully.
-- Firmware flashing uses the ESP32 ROM bootloader over the same USB serial port. Disconnect any live Serial v2 session first. Default flashes write the program segments only (`0x1000`, `0x8000`, `0xE000`, `0x10000`) so NVS and LittleFS survive; a full erase is optional.
+- Firmware flashing uses the ESP32 ROM bootloader over the same USB serial port. Disconnect any live Serial v2 session first. Default flashes write the program segments only (`0x1000`, `0x8000`, `0xE000`, `0x10000`) in one `write_bins_to_flash` session so NVS and LittleFS survive; a full erase is optional. Default flash baud is `115200`; `460800` is optional.
 
 ## Cross-platform rules
 

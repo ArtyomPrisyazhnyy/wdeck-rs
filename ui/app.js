@@ -596,6 +596,7 @@
       '<label for="' + prefix + '-fw-file">Custom .bin</label><input type="file" id="' + prefix + '-fw-file" accept=".bin,application/octet-stream" />' +
       '<label>Erase entire flash</label><input type="checkbox" id="' + prefix + '-fw-erase" />' +
       '<label>Reconnect after flash</label><input type="checkbox" id="' + prefix + '-fw-reconnect" checked />' +
+      '<label for="' + prefix + '-fw-baud">Flash speed</label><select class="input" id="' + prefix + '-fw-baud"><option value="115200" selected>115200 (Safe)</option><option value="460800">460800 (Fast)</option></select>' +
       '</div>' +
       '<p class="fw-hint">Leave erase off to keep key pictures and touch calibration. If the board does not enter the bootloader, hold BOOT on the ESP32 and press Flash ESP32 again. After flashing, save Wi-Fi credentials in Devices → Wi-Fi.</p>' +
       '<div class="dropdown-actions" style="justify-content:flex-start;margin-top:16px">' +
@@ -643,12 +644,13 @@
           eraseAll: root.querySelector('#' + prefix + '-fw-erase').checked,
           reconnect: root.querySelector('#' + prefix + '-fw-reconnect').checked,
           customBinBase64: custom,
+          flashBaud: Number(root.querySelector('#' + prefix + '-fw-baud').value) || 115200,
         }));
         toast('Firmware flashed');
       } catch (e) {
         const message = String(e);
-        const alreadyLogged = (state.flashLog || []).includes(message);
-        updateFlashUi(prefix, { stage: 'error', percent: 0, message, log: alreadyLogged ? null : message });
+        const alreadyLogged = (state.flashLog || []).some((line) => String(line).includes(message));
+        updateFlashUi(prefix, { stage: 'error', percent: state.lastFlashPercent || 0, message, log: alreadyLogged ? null : message });
         toast(message);
       } finally {
         button.disabled = false;
@@ -661,6 +663,7 @@
     const stage = $(prefix + '-fw-stage');
     const log = $(prefix + '-fw-log');
     if (!bar || !stage) return;
+    if (typeof progress.percent === 'number') state.lastFlashPercent = progress.percent;
     bar.style.width = Math.max(0, Math.min(100, progress.percent || 0)) + '%';
     stage.textContent = (progress.stage || 'idle') + ' · ' + (progress.percent || 0) + '% · ' + (progress.message || '');
     if (progress.log) {
