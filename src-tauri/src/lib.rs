@@ -41,6 +41,8 @@ fn app_info(host: State<'_, SharedHost>) -> Result<serde_json::Value, String> {
             "default_baud": protocol::DEFAULT_BAUD,
             "supported_bauds": protocol::SUPPORTED_BAUDS,
             "manual_port": h.state.config.manual_port(),
+            "default_wifi_host": protocol::DEFAULT_WIFI_HOST,
+            "default_wifi_port": protocol::DEFAULT_WIFI_PORT,
         }))
     })
 }
@@ -185,6 +187,30 @@ fn connect_device(port: String, host: State<'_, SharedHost>) -> Result<HostSnaps
 }
 
 #[tauri::command]
+fn connect_wifi(target: String, host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
+    with_host(&host, |h| {
+        let (wifi_host, wifi_port) = protocol::parse_wifi_target(&target)?;
+        h.connect_wifi(wifi_host, wifi_port)?;
+        Ok(h.snapshot())
+    })
+}
+
+#[tauri::command]
+fn wifi_status(host: State<'_, SharedHost>) -> Result<String, String> {
+    with_host(&host, |h| h.wifi_status())
+}
+
+#[tauri::command]
+fn wifi_set(ssid: String, password: String, host: State<'_, SharedHost>) -> Result<String, String> {
+    with_host(&host, |h| h.wifi_set(&ssid, &password))
+}
+
+#[tauri::command]
+fn wifi_clear(host: State<'_, SharedHost>) -> Result<String, String> {
+    with_host(&host, |h| h.wifi_clear())
+}
+
+#[tauri::command]
 fn disconnect_device(host: State<'_, SharedHost>) -> Result<HostSnapshot, String> {
     with_host(&host, |h| {
         h.disconnect()?;
@@ -211,6 +237,8 @@ fn send_serial(line: String, host: State<'_, SharedHost>) -> Result<(), String> 
         "RESET" => h.send_command(protocol::Command::Reset),
         "TEST" => h.send_command(protocol::Command::Test),
         "HW_INFO" => h.send_command(protocol::Command::HwInfo),
+        "WIFI_STATUS" => h.send_command(protocol::Command::WifiStatus),
+        "WIFI_CLEAR" => h.send_command(protocol::Command::WifiClear),
         other => h.send_raw(other),
     })
 }
@@ -404,6 +432,10 @@ pub fn run() {
             rename_page,
             delete_page,
             connect_device,
+            connect_wifi,
+            wifi_status,
+            wifi_set,
+            wifi_clear,
             disconnect_device,
             auto_connect,
             device_status,

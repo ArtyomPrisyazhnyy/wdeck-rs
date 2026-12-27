@@ -186,6 +186,13 @@ pub struct DeviceSettings {
     pub grid_dx: i16,
     #[serde(default)]
     pub grid_dy: i16,
+    /// `usb` or `wifi`.
+    #[serde(default = "default_transport")]
+    pub transport: String,
+    #[serde(default = "default_wifi_host")]
+    pub wifi_host: String,
+    #[serde(default = "default_wifi_port")]
+    pub wifi_port: u16,
 }
 
 impl Default for DeviceSettings {
@@ -198,6 +205,9 @@ impl Default for DeviceSettings {
             manual_port: String::new(),
             grid_dx: 0,
             grid_dy: 0,
+            transport: default_transport(),
+            wifi_host: default_wifi_host(),
+            wifi_port: default_wifi_port(),
         }
     }
 }
@@ -210,6 +220,15 @@ fn default_baud() -> u32 {
 }
 fn default_brightness() -> u8 {
     255
+}
+fn default_transport() -> String {
+    "usb".into()
+}
+fn default_wifi_host() -> String {
+    crate::protocol::DEFAULT_WIFI_HOST.into()
+}
+fn default_wifi_port() -> u16 {
+    crate::protocol::DEFAULT_WIFI_PORT
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -757,6 +776,30 @@ mod tests {
             imported.config.key("main", 0).unwrap().kind,
             "sys_vol_down"
         );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn persists_wifi_target_and_transport() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("wdeck-rs-wifi-{stamp}"));
+        let path = dir.join("config.json");
+        let mut state = AppState::load(path.clone(), None, "test");
+        let mut settings = state.config.settings();
+        settings.transport = "wifi".into();
+        settings.wifi_host = "wdeck.local".into();
+        settings.wifi_port = 8765;
+        state.config.set_settings(&settings);
+        state.save().unwrap();
+
+        let loaded = AppState::load(path, None, "test");
+        let saved = loaded.config.settings();
+        assert_eq!(saved.transport, "wifi");
+        assert_eq!(saved.wifi_host, "wdeck.local");
+        assert_eq!(saved.wifi_port, 8765);
         let _ = fs::remove_dir_all(dir);
     }
 }

@@ -598,8 +598,9 @@
     const integ = (state.deck && state.deck.integrations) || {};
     if (view === 'devices') {
       $('view-title').textContent = 'Devices';
-      $('view-text').textContent = 'Pick a serial port, connect, and control brightness, baud and calibration.';
-      extra.innerHTML = '<div class="form-grid">' +
+      $('view-text').textContent = 'Connect over USB Serial or Wi-Fi, provision the deck onto your LAN, and control brightness, baud and calibration.';
+      const wifiTarget = (settings.wifi_host || 'wdeck.local') + ':' + (settings.wifi_port || 8765);
+      extra.innerHTML = '<h2 class="section-title">USB Serial</h2><div class="form-grid">' +
         field('Serial port', 'dev-port', state.pickedPort || settings.manual_port || '') +
         field('Baud rate', 'dev-baud', settings.baud || 250000, 'number') +
         field('Brightness', 'dev-bright', settings.brightness == null ? 255 : settings.brightness, 'number') +
@@ -607,11 +608,23 @@
         '<label>Cancel calibration on connect</label><input type="checkbox" id="dev-calib"' + (settings.cancel_calib !== false ? ' checked' : '') + ' />' +
         '</div><div class="dropdown-actions" style="justify-content:flex-start;margin-top:16px">' +
         '<button class="btn" id="dev-refresh">Refresh ports</button>' +
-        '<button class="btn primary" id="dev-connect">Connect</button>' +
+        '<button class="btn primary" id="dev-connect">Connect USB</button>' +
         '<button class="btn" id="dev-disconnect">Disconnect</button>' +
         '<button class="btn" id="dev-calib-cancel">CALIB_CANCEL</button>' +
         '<button class="btn" id="dev-calib-start">Calibrate</button>' +
         '<button class="btn" id="dev-resend">Send pictures again</button>' +
+        '</div>' +
+        '<h2 class="section-title">Wi-Fi</h2><div class="form-grid">' +
+        field('Host:port', 'dev-wifi-target', wifiTarget) +
+        field('SSID', 'dev-wifi-ssid', '') +
+        '<label for="dev-wifi-pass">Password</label><input class="input" id="dev-wifi-pass" type="password" autocomplete="off" />' +
+        '</div><p class="wifi-status" id="dev-wifi-status">Wi-Fi status: not queried</p>' +
+        '<div class="dropdown-actions" style="justify-content:flex-start;margin-top:16px">' +
+        '<button class="btn primary" id="dev-wifi-connect">Connect Wi-Fi</button>' +
+        '<button class="btn" id="dev-wifi-disconnect">Disconnect</button>' +
+        '<button class="btn" id="dev-wifi-status-btn">Refresh status</button>' +
+        '<button class="btn" id="dev-wifi-save">Save / Provision</button>' +
+        '<button class="btn" id="dev-wifi-clear">Clear Wi-Fi</button>' +
         '</div><div class="serial-log" id="dev-log"></div>';
       extra.querySelector('#dev-refresh').onclick = refreshPorts;
       extra.querySelector('#dev-connect').onclick = async () => {
@@ -624,6 +637,48 @@
       extra.querySelector('#dev-calib-start').onclick = () => invoke('start_calibration').catch((e) => toast(String(e)));
       extra.querySelector('#dev-resend').onclick = async () => applyDeck(await invoke('resend_images'));
       extra.querySelector('#dev-bright').onchange = async (e) => applyDeck(await invoke('set_brightness', { value: Number(e.target.value) }));
+      extra.querySelector('#dev-wifi-connect').onclick = async () => {
+        const target = extra.querySelector('#dev-wifi-target').value.trim() || 'wdeck.local:8765';
+        await saveDeviceSettings(extra);
+        try {
+          applyDeck(await invoke('connect_wifi', { target }));
+          const deadline = Date.now() + 6000;
+          let snap = state.snapshot;
+          while (Date.now() < deadline) {
+            snap = await invoke('get_snapshot');
+            applyDeck(snap);
+            const device = snap && snap.device;
+            if (device && (device.connected || device.last_error)) break;
+            await new Promise((resolve) => setTimeout(resolve, 150));
+          }
+          if (snap && snap.device && snap.device.last_error) toast(snap.device.last_error);
+        } catch (e) { toast(String(e)); }
+      };
+      extra.querySelector('#dev-wifi-disconnect').onclick = async () => applyDeck(await invoke('disconnect_device'));
+      extra.querySelector('#dev-wifi-status-btn').onclick = async () => {
+        try {
+          const line = await invoke('wifi_status');
+          extra.querySelector('#dev-wifi-status').textContent = line;
+        } catch (e) { toast(String(e)); }
+      };
+      extra.querySelector('#dev-wifi-save').onclick = async () => {
+        const ssid = extra.querySelector('#dev-wifi-ssid').value.trim();
+        const password = extra.querySelector('#dev-wifi-pass').value;
+        try {
+          const line = await invoke('wifi_set', { ssid, password });
+          extra.querySelector('#dev-wifi-status').textContent = line;
+          const ok = /^WIFI_OK:([^:]+):(\d+)/.exec(line);
+          if (ok) extra.querySelector('#dev-wifi-target').value = ok[1] + ':' + ok[2];
+          toast(line);
+        } catch (e) { toast(String(e)); }
+      };
+      extra.querySelector('#dev-wifi-clear').onclick = async () => {
+        try {
+          const line = await invoke('wifi_clear');
+          extra.querySelector('#dev-wifi-status').textContent = line;
+          toast(line);
+        } catch (e) { toast(String(e)); }
+      };
       if (state.snapshot) extra.querySelector('#dev-log').textContent = (state.snapshot.logs || []).join('\n');
     } else if (view === 'layouts') {
       $('view-title').textContent = 'Layouts';
@@ -787,6 +842,8 @@
       brightness: Number(root.querySelector('#dev-bright').value) || 255,
       auto_connect: root.querySelector('#dev-auto').checked,
       cancel_calib: root.querySelector('#dev-calib').checked,
+      wifi_host: ((root.querySelector('#dev-wifi-target') || {}).value || 'wdeck.local:8765').split(':')[0],
+      wifi_port: Number((((root.querySelector('#dev-wifi-target') || {}).value || '').split(':')[1])) || 8765,
     });
     applyDeck(await invoke('save_settings', { settings }));
   }
