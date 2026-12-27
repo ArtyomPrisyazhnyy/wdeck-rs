@@ -102,7 +102,11 @@ impl Host {
     }
 
     pub fn connect(&mut self, port: String) -> Result<(), String> {
-        let settings = self.state.config.settings();
+        let mut settings = self.state.config.settings();
+        settings.transport = "usb".into();
+        settings.manual_port = port.clone();
+        self.state.config.set_settings(&settings);
+        self.state.save().map_err(|e| e.to_string())?;
         self.uploaded.clear();
         self.force_resend = true;
         self.device.send(HostToDevice::Connect {
@@ -110,6 +114,78 @@ impl Host {
             baud: settings.baud,
             cancel_calib: settings.cancel_calib,
         })
+    }
+
+    pub fn connect_wifi(&mut self, host: String, port: u16) -> Result<(), String> {
+        let mut settings = self.state.config.settings();
+        settings.transport = "wifi".into();
+        settings.wifi_host = host.clone();
+        settings.wifi_port = port;
+        self.state.config.set_settings(&settings);
+        self.state.save().map_err(|e| e.to_string())?;
+        self.uploaded.clear();
+        self.force_resend = true;
+        self.device.send(HostToDevice::ConnectTcp {
+            host,
+            port,
+            cancel_calib: settings.cancel_calib,
+        })
+    }
+
+    pub fn wifi_query(&mut self, line: &str, timeout_ms: u64) -> Result<String, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.device.send(HostToDevice::Query {
+            line: line.to_owned(),
+            timeout_ms,
+            reply: tx,
+        })?;
+        rx.recv_timeout(Duration::from_millis(timeout_ms + 500))
+            .map_err(|_| format!("timed out waiting for {line}"))?
+    }
+
+    fn require_usb_for_wifi_setup(&self, action: &str) -> Result<(), String> {
+        if !self.status.connected {
+            return Err(format!(
+                "Connect the deck over USB Serial before you {action}"
+            ));
+        }
+        if self.status.transport != "usb" {
+            return Err(format!(
+                "Disconnect Wi-Fi and connect over USB Serial before you {action}"
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn wifi_status(&mut self) -> Result<String, String> {
+        if !self.status.connected {
+            return Err("Connect the deck over USB Serial or Wi-Fi before reading Wi-Fi status".into());
+        }
+        self.wifi_query("WIFI_STATUS", 2500)
+    }
+
+    pub fn wifi_set(&mut self, ssid: &str, password: &str) -> Result<String, String> {
+        if ssid.trim().is_empty() {
+            return Err("Wi-Fi SSID is empty".into());
+        }
+        self.require_usb_for_wifi_setup("save Wi-Fi credentials")?;
+        let line = protocol::Command::WifiSet {
+            ssid: ssid.trim().to_owned(),
+            password: password.to_owned(),
+        }
+        .encode();
+        let reply = self.wifi_query(&line, 18_000)?;
+        if let Some(rest) = reply.strip_prefix("WIFI_OK:") {
+            protocol::parse_wifi_ok(rest)?;
+        } else if let Some(reason) = reply.strip_prefix("WIFI_ERR:") {
+            return Err(format!("Wi-Fi provisioning failed: {reason}"));
+        }
+        Ok(reply)
+    }
+
+    pub fn wifi_clear(&mut self) -> Result<String, String> {
+        self.require_usb_for_wifi_setup("clear Wi-Fi credentials")?;
+        self.wifi_query("WIFI_CLEAR", 2500)
     }
 
     pub fn disconnect(&mut self) -> Result<(), String> {
@@ -120,6 +196,12 @@ impl Host {
         let settings = self.state.config.settings();
         if !settings.auto_connect {
             return Ok(None);
+        }
+        if settings.transport == "wifi" && !settings.wifi_host.is_empty() {
+            let host = settings.wifi_host.clone();
+            let port = settings.wifi_port;
+            self.connect_wifi(host.clone(), port)?;
+            return Ok(Some(format!("{host}:{port}")));
         }
         let ports = device::list_ports()?;
         let picked = if !settings.manual_port.is_empty()

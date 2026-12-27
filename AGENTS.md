@@ -6,7 +6,8 @@ Single source of truth for coding agents working in this repository (Grok Build 
 
 - **Goal:** a cross-platform (**Windows + macOS**) clone of the official **Wdeck App** (host software for the Wdeck DIY ESP32 touch macropad) that matches its UX and visuals and stays **100% compatible with the stock Wdeck ESP32 firmware**.
 - **Stack:** **Tauri v2** + **Rust**.
-  - `src-tauri/` — Rust backend: Tauri commands (IPC), `protocol/` (Wdeck Serial v2), `platform/` (OS integration), `device.rs` (port listing / probe), `state.rs` (profile JSON).
+  - `src-tauri/` — Rust backend: Tauri commands (IPC), `protocol/` (Wdeck Serial v2), `platform/` (OS integration), `device.rs` (port listing / probe), `transport.rs` (USB Serial and Wi-Fi TCP), `state.rs` (profile JSON).
+  - `firmware/` — ESP32 sketch (`wdeck_firmware.ino`) with USB Serial v2 plus optional Wi-Fi TCP.
   - `ui/` — static front-end (plain HTML/CSS/JS, no bundler). `tauri.conf.json` uses `frontendDist: "../ui"`, so there is no Node build step.
 - The previous GPUI skeleton was replaced by Tauri v2; do not reintroduce GPUI.
 
@@ -14,7 +15,7 @@ Single source of truth for coding agents working in this repository (Grok Build 
 
 Source of truth for the wire format is the stock firmware (`wdeck_firmware.ino`) shipped with the official app. Keep `src-tauri/src/protocol/` consistent with it.
 
-- **USB Serial only** (UART bridge such as CP210x/CH340 on classic ESP32, USB CDC on S2/S3). **Never use `hidapi`** or USB HID.
+- **USB Serial** (UART bridge such as CP210x/CH340 on classic ESP32, USB CDC on S2/S3) is the stock transport. **Never use `hidapi`** or USB HID. Optional **Wi-Fi TCP** (`wdeck.local:8765`, `WIFI_SET` / `WIFI_STATUS` / `WIFI_CLEAR`) speaks the same Serial v2 lines; USB must stay usable while Wi-Fi connects.
 - **Default baud is `250000`.** The device boots at 250000 and falls back to it after sleep.
 - `BAUD:<rate>` switches speed (115200, 250000, 500000, 921600, 1000000, 2000000). After sending it the host must reopen at the new rate and send **`PING` within 3 s**, otherwise the firmware reverts.
 - **Keepalive < 10 s:** the firmware sleeps and resets to 250000 baud after 10 s without host traffic. Send something (e.g. `PING`) at least every ~5 s while connected.

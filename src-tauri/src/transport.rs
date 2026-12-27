@@ -1,7 +1,9 @@
 //! Live Serial v2 session: open, handshake, keepalive, `IMG_BIN`, reconnect.
+//! The same state machine talks to USB Serial or a Wi-Fi TCP socket.
 
 use std::collections::HashSet;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -28,6 +30,8 @@ pub struct DeviceStatus {
     pub calibrating: bool,
     pub last_error: Option<String>,
     pub brightness: u8,
+    /// `usb` or `wifi`.
+    pub transport: String,
 }
 
 impl Default for DeviceStatus {
@@ -42,6 +46,7 @@ impl Default for DeviceStatus {
             calibrating: false,
             last_error: None,
             brightness: 255,
+            transport: "usb".into(),
         }
     }
 }
@@ -53,8 +58,19 @@ pub enum HostToDevice {
         baud: u32,
         cancel_calib: bool,
     },
+    ConnectTcp {
+        host: String,
+        port: u16,
+        cancel_calib: bool,
+    },
     Disconnect,
     Command(Command),
+    /// Send a line and wait for the next matching reply (used by Wi-Fi provisioning).
+    Query {
+        line: String,
+        timeout_ms: u64,
+        reply: Sender<Result<String, String>>,
+    },
     Upload {
         img_id: String,
         bytes: Vec<u8>,
@@ -105,9 +121,50 @@ impl Drop for DeviceHandle {
     }
 }
 
+enum Link {
+    Serial(Box<dyn serialport::SerialPort>),
+    Tcp(TcpStream),
+}
+
+impl Link {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Link::Serial(port) => port.read(buf),
+            Link::Tcp(stream) => stream.read(buf),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Link::Serial(port) => port.write_all(buf),
+            Link::Tcp(stream) => stream.write_all(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Link::Serial(port) => port.flush(),
+            Link::Tcp(stream) => stream.flush(),
+        }
+    }
+
+    fn set_baud_rate(&mut self, baud: u32) -> Result<(), String> {
+        match self {
+            Link::Serial(port) => port
+                .set_baud_rate(baud)
+                .map_err(|e| format!("cannot switch host baud to {baud}: {e}")),
+            Link::Tcp(_) => Ok(()),
+        }
+    }
+
+    fn is_tcp(&self) -> bool {
+        matches!(self, Link::Tcp(_))
+    }
+}
+
 struct Session {
     port_name: String,
-    port: Box<dyn serialport::SerialPort>,
+    port: Link,
     baud: u32,
     lines: LineBuf,
     caps: Option<Caps>,
@@ -116,6 +173,7 @@ struct Session {
     uploaded: HashSet<String>,
     last_tx: Instant,
     brightness: u8,
+    transport: String,
 }
 
 fn worker(rx: Receiver<HostToDevice>, events: Sender<DeviceToHost>) {
@@ -152,12 +210,50 @@ fn worker(rx: Receiver<HostToDevice>, events: Sender<DeviceToHost>) {
                         status = DeviceStatus {
                             last_error: Some(error.clone()),
                             port: Some(port),
+                            transport: "usb".into(),
                             ..DeviceStatus::default()
                         };
                         let _ = events.send(DeviceToHost::Status(status.clone()));
                         let _ = events.send(DeviceToHost::Log(error));
                     }
                 }
+            }
+            Ok(HostToDevice::ConnectTcp {
+                host,
+                port,
+                cancel_calib,
+            }) => {
+                session = None;
+                let label = format!("{host}:{port}");
+                match connect_tcp(&host, port, cancel_calib, &events) {
+                    Ok(s) => {
+                        status = status_of(&s, None);
+                        let _ = events.send(DeviceToHost::Status(status.clone()));
+                        session = Some(s);
+                    }
+                    Err(error) => {
+                        status = DeviceStatus {
+                            last_error: Some(error.clone()),
+                            port: Some(label),
+                            transport: "wifi".into(),
+                            ..DeviceStatus::default()
+                        };
+                        let _ = events.send(DeviceToHost::Status(status.clone()));
+                        let _ = events.send(DeviceToHost::Log(error));
+                    }
+                }
+            }
+            Ok(HostToDevice::Query {
+                line,
+                timeout_ms,
+                reply,
+            }) => {
+                let result = if let Some(s) = session.as_mut() {
+                    query_line(s, &line, Duration::from_millis(timeout_ms), &events)
+                } else {
+                    Err("device is not connected".into())
+                };
+                let _ = reply.send(result);
             }
             Ok(HostToDevice::Command(cmd)) => {
                 if let Some(s) = session.as_mut() {
@@ -247,6 +343,7 @@ fn status_of(session: &Session, error: Option<String>) -> DeviceStatus {
         calibrating: session.calibrating,
         last_error: error,
         brightness: session.brightness,
+        transport: session.transport.clone(),
     }
 }
 
@@ -266,13 +363,14 @@ fn connect(
     let _ = events.send(DeviceToHost::Log(format!(
         "Opening {port_name} at {DEFAULT_BAUD} baud"
     )));
-    let mut port = open_port(port_name, DEFAULT_BAUD)?;
+    let port = open_port(port_name, DEFAULT_BAUD)?;
     // Opening toggles DTR/RTS on most UART bridges and resets a classic ESP32.
+    let mut link = Link::Serial(port);
     let boot_until = Instant::now() + BOOT_WAIT;
     let mut lines = LineBuf::default();
     let mut collected = Vec::new();
     while Instant::now() < boot_until {
-        collected.extend(read_lines(&mut *port, &mut lines)?);
+        collected.extend(read_lines(&mut link, &mut lines)?);
     }
     for line in &collected {
         emit_line(line, events);
@@ -280,7 +378,7 @@ fn connect(
 
     let mut session = Session {
         port_name: port_name.to_owned(),
-        port,
+        port: link,
         baud: DEFAULT_BAUD,
         lines,
         caps: None,
@@ -290,6 +388,7 @@ fn connect(
         uploaded: HashSet::new(),
         last_tx: Instant::now(),
         brightness: 255,
+        transport: "usb".into(),
     };
 
     write_command(&mut session, &Command::Ping)?;
@@ -340,7 +439,11 @@ fn connect(
             if native { "native" } else { "uart" }
         )));
     }
-    if !native && preferred_baud != DEFAULT_BAUD && SUPPORTED_BAUDS.contains(&preferred_baud) {
+    if !session.port.is_tcp()
+        && !native
+        && preferred_baud != DEFAULT_BAUD
+        && SUPPORTED_BAUDS.contains(&preferred_baud)
+    {
         upgrade_baud(&mut session, preferred_baud, events)?;
     }
 
@@ -351,6 +454,121 @@ fn connect(
         session.port_name, session.baud
     )));
     Ok(session)
+}
+
+fn connect_tcp(
+    host: &str,
+    port: u16,
+    cancel_calib: bool,
+    events: &Sender<DeviceToHost>,
+) -> Result<Session, String> {
+    let label = format!("{host}:{port}");
+    let _ = events.send(DeviceToHost::Log(format!("Opening TCP {label}")));
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {label}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("cannot resolve {label}"))?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(4))
+        .map_err(|e| format!("cannot connect {label}: {e}"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|e| format!("cannot set TCP_NODELAY on {label}: {e}"))?;
+    stream
+        .set_read_timeout(Some(READ_TIMEOUT))
+        .map_err(|e| format!("cannot set TCP timeout on {label}: {e}"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| format!("cannot set TCP write timeout on {label}: {e}"))?;
+
+    let mut session = Session {
+        port_name: label,
+        port: Link::Tcp(stream),
+        baud: DEFAULT_BAUD,
+        lines: LineBuf::default(),
+        caps: None,
+        model: None,
+        calibrating: false,
+        uploaded: HashSet::new(),
+        last_tx: Instant::now(),
+        brightness: 255,
+        transport: "wifi".into(),
+    };
+
+    write_command(&mut session, &Command::Ping)?;
+    wait_for(&mut session, events, HANDSHAKE_WAIT, |s, ev| {
+        if matches!(ev, DeviceEvent::CalibStart) {
+            s.calibrating = true;
+        }
+        ev.is_pong()
+    })?;
+
+    if session.model.is_none() {
+        return Err(format!(
+            "{} did not answer PONG; check the IP, mDNS name, and that the deck is on Wi-Fi",
+            session.port_name
+        ));
+    }
+
+    if session.calibrating && cancel_calib {
+        write_command(&mut session, &Command::CalibCancel)?;
+        let _ = wait_for(&mut session, events, Duration::from_millis(1500), |s, ev| {
+            if matches!(ev, DeviceEvent::CalibCancelled) {
+                s.calibrating = false;
+                true
+            } else {
+                false
+            }
+        });
+        session.calibrating = false;
+        write_command(&mut session, &Command::Ping)?;
+        let _ = wait_for(&mut session, events, HANDSHAKE_WAIT, |_, ev| ev.is_pong());
+    }
+
+    write_command(&mut session, &Command::Caps)?;
+    let _ = wait_for(&mut session, events, HANDSHAKE_WAIT, |_, ev| {
+        matches!(ev, DeviceEvent::Caps(_))
+    });
+
+    let brightness = session.brightness;
+    write_command(&mut session, &Command::Bright(brightness))?;
+    let _ = events.send(DeviceToHost::Log(format!(
+        "Connected to {} over Wi-Fi TCP",
+        session.port_name
+    )));
+    Ok(session)
+}
+
+fn query_line(
+    session: &mut Session,
+    line: &str,
+    timeout: Duration,
+    events: &Sender<DeviceToHost>,
+) -> Result<String, String> {
+    session
+        .port
+        .write_all(format!("{}\n", line.trim()).as_bytes())
+        .map_err(|e| format!("write error: {e}"))?;
+    let _ = session.port.flush();
+    session.last_tx = Instant::now();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        for received in read_lines(&mut session.port, &mut session.lines)? {
+            emit_line(&received, events);
+            if received.starts_with("WIFI_") {
+                if let Ok(event) = protocol::parse_event(&received) {
+                    apply_event(session, &event);
+                    let _ = events.send(DeviceToHost::Event(event));
+                }
+                return Ok(received);
+            }
+            if let Ok(event) = protocol::parse_event(&received) {
+                apply_event(session, &event);
+                let _ = events.send(DeviceToHost::Event(event));
+            }
+        }
+    }
+    Err(format!("no reply to {line}"))
 }
 
 fn upgrade_baud(
@@ -369,10 +587,7 @@ fn upgrade_baud(
     if matches!(ack, Some(DeviceEvent::AckBaud { native: true })) {
         return Ok(());
     }
-    session
-        .port
-        .set_baud_rate(baud)
-        .map_err(|e| format!("cannot switch host baud to {baud}: {e}"))?;
+    session.port.set_baud_rate(baud)?;
     session.baud = baud;
     session.lines = LineBuf::default();
     thread::sleep(Duration::from_millis(30));
@@ -382,10 +597,7 @@ fn upgrade_baud(
     })?;
     if pong.is_none() {
         // Firmware reverts after 3 s; fall back so we can talk again.
-        session
-            .port
-            .set_baud_rate(DEFAULT_BAUD)
-            .map_err(|e| e.to_string())?;
+        session.port.set_baud_rate(DEFAULT_BAUD)?;
         session.baud = DEFAULT_BAUD;
         write_command(session, &Command::Ping)?;
         let _ = wait_for(session, events, HANDSHAKE_WAIT, |_, ev| ev.is_pong());
@@ -409,7 +621,7 @@ fn wait_for(
 ) -> Result<Option<DeviceEvent>, String> {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        for line in read_lines(&mut *session.port, &mut session.lines)? {
+        for line in read_lines(&mut session.port, &mut session.lines)? {
             emit_line(&line, events);
             if let Ok(event) = protocol::parse_event(&line) {
                 apply_event(session, &event);
@@ -435,7 +647,7 @@ fn apply_event(session: &mut Session, event: &DeviceEvent) {
 }
 
 fn pump_reads(session: &mut Session, events: &Sender<DeviceToHost>) -> Result<(), String> {
-    for line in read_lines(&mut *session.port, &mut session.lines)? {
+    for line in read_lines(&mut session.port, &mut session.lines)? {
         emit_line(&line, events);
         if let Ok(event) = protocol::parse_event(&line) {
             apply_event(session, &event);
@@ -449,16 +661,19 @@ fn emit_line(line: &str, events: &Sender<DeviceToHost>) {
     let _ = events.send(DeviceToHost::Log(line.to_owned()));
 }
 
-fn read_lines(
-    port: &mut dyn serialport::SerialPort,
-    lines: &mut LineBuf,
-) -> Result<Vec<String>, String> {
+fn read_lines(port: &mut Link, lines: &mut LineBuf) -> Result<Vec<String>, String> {
     let mut chunk = [0u8; 512];
     match port.read(&mut chunk) {
         Ok(n) if n > 0 => Ok(lines.push(&chunk[..n])),
         Ok(_) => Ok(Vec::new()),
-        Err(e) if e.kind() == ErrorKind::TimedOut => Ok(Vec::new()),
-        Err(e) => Err(format!("serial read error: {e}")),
+        Err(e)
+            if e.kind() == ErrorKind::TimedOut
+                || e.kind() == ErrorKind::WouldBlock
+                || e.kind() == ErrorKind::Interrupted =>
+        {
+            Ok(Vec::new())
+        }
+        Err(e) => Err(format!("link read error: {e}")),
     }
 }
 
@@ -467,7 +682,7 @@ fn write_command(session: &mut Session, command: &Command) -> Result<(), String>
     session
         .port
         .write_all(format!("{line}\n").as_bytes())
-        .map_err(|e| format!("serial write error: {e}"))?;
+        .map_err(|e| format!("link write error: {e}"))?;
     let _ = session.port.flush();
     session.last_tx = Instant::now();
     Ok(())
@@ -678,6 +893,17 @@ pub mod mock {
             } else if line.starts_with("CALIB") {
                 self.calibrating = true;
                 self.reply("CALIB_START");
+            } else if line == "WIFI_STATUS" {
+                self.reply("WIFI_STATE:DISCONNECTED");
+            } else if line == "WIFI_CLEAR" {
+                self.reply("WIFI_OK:CLEARED");
+            } else if let Some(rest) = line.strip_prefix("WIFI_SET:") {
+                let ssid = rest.split('\t').next().unwrap_or("");
+                if ssid.is_empty() {
+                    self.reply("WIFI_ERR:ssid");
+                } else {
+                    self.reply("WIFI_OK:192.168.1.20:8765");
+                }
             }
         }
     }
@@ -753,5 +979,102 @@ pub mod mock {
         port.write_all_host(b"ZZZZ");
         let text = String::from_utf8(port.read_host()).unwrap();
         assert!(text.contains("ERR_IMG_BIN:crc"), "{text}");
+    }
+
+    #[test]
+    fn mock_wifi_commands_use_the_same_line_framing() {
+        let (mut port, _) = MockPort::pair(false);
+        port.write_all_host(b"WIFI_STATUS\n");
+        let text = String::from_utf8(port.read_host()).unwrap();
+        assert!(text.contains("WIFI_STATE:DISCONNECTED"), "{text}");
+        port.write_all_host(b"WIFI_SET:Lab\tsecret\n");
+        let text = String::from_utf8(port.read_host()).unwrap();
+        assert!(text.contains("WIFI_OK:192.168.1.20:8765"), "{text}");
+        port.write_all_host(b"WIFI_CLEAR\n");
+        let text = String::from_utf8(port.read_host()).unwrap();
+        assert!(text.contains("WIFI_OK:CLEARED"), "{text}");
+    }
+
+    #[test]
+    fn tcp_and_usb_share_newline_framing() {
+        let mut buf = crate::protocol::LineBuf::default();
+        let lines = buf.push(b"PONG_WDECK_DIY\nCAPS:proto=2;wifi=1;tcp=8765\n");
+        assert_eq!(
+            lines,
+            vec![
+                "PONG_WDECK_DIY".to_string(),
+                "CAPS:proto=2;wifi=1;tcp=8765".to_string()
+            ]
+        );
+        assert!(crate::protocol::parse_event(&lines[1]).is_ok());
+    }
+
+    #[test]
+    fn tcp_loopback_handshake_uses_serial_v2_lines() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_nodelay(true).unwrap();
+            let mut buf = [0u8; 64];
+            let mut got = Vec::new();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                .unwrap();
+            while !got.windows(5).any(|w| w == b"PING\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            stream.write_all(b"PONG_WDECK_DIY\n").unwrap();
+            got.clear();
+            while !got.windows(5).any(|w| w == b"CAPS\n") {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => got.extend_from_slice(&buf[..n]),
+                    Err(_) => break,
+                }
+            }
+            stream
+                .write_all(b"CAPS:proto=2;id=TCPTEST;model=diy;usb=uart;btn=85;chunk=8;rle=1;wifi=1;tcp=8765\n")
+                .unwrap();
+        });
+
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_millis(200)))
+            .unwrap();
+        stream.write_all(b"PING\n").unwrap();
+        let mut lines = crate::protocol::LineBuf::default();
+        let mut collected = Vec::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && collected.is_empty() {
+            let mut chunk = [0u8; 128];
+            if let Ok(n) = stream.read(&mut chunk) {
+                collected.extend(lines.push(&chunk[..n]));
+            }
+        }
+        assert!(collected.iter().any(|l| l.starts_with("PONG_WDECK")), "{collected:?}");
+        stream.write_all(b"CAPS\n").unwrap();
+        collected.clear();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && collected.is_empty() {
+            let mut chunk = [0u8; 256];
+            if let Ok(n) = stream.read(&mut chunk) {
+                collected.extend(lines.push(&chunk[..n]));
+            }
+        }
+        assert!(
+            collected.iter().any(|l| l.contains("wifi=1") && l.contains("tcp=8765")),
+            "{collected:?}"
+        );
+        server.join().unwrap();
     }
 }

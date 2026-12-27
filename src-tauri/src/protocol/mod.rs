@@ -1,9 +1,10 @@
-//! Wdeck USB Serial protocol, version 2.
+//! Wdeck Serial protocol, version 2.
 //!
-//! Transport is a plain serial port (UART bridge on classic ESP32, USB CDC on
-//! S2/S3) — not USB HID. Host -> device commands are newline-terminated text
-//! lines; device -> host events are newline-terminated text lines too.
-//! Image uploads switch to a binary, stop-and-wait transfer after `IMG_BIN`.
+//! The stock transport is a plain serial port (UART bridge on classic ESP32, USB
+//! CDC on S2/S3) — not USB HID. Optional Wi-Fi TCP (`wdeck.local:8765`) carries
+//! the same newline-terminated text lines. Host -> device commands and
+//! device -> host events are `\n`-terminated. Image uploads switch to a binary,
+//! stop-and-wait transfer after `IMG_BIN`.
 
 pub mod image;
 pub mod rle;
@@ -30,6 +31,10 @@ pub const MAX_LINE: usize = 4096;
 pub const MAX_IMG_ID: usize = 24;
 /// Longest `IMG_BIN` payload (`MAX_UPLOAD`).
 pub const MAX_UPLOAD: usize = 512 * 1024;
+/// Default Wi-Fi TCP port advertised by the firmware (`WDECK_WIFI_PORT`).
+pub const DEFAULT_WIFI_PORT: u16 = 8765;
+/// Default mDNS name of a Wi-Fi deck.
+pub const DEFAULT_WIFI_HOST: &str = "wdeck.local";
 
 /// Host -> device command.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +99,12 @@ pub enum Command {
     Keep(Vec<String>),
     /// `KEEP_END`.
     KeepEnd,
+    /// `WIFI_SET:<ssid>\t<password>` — store credentials and join the LAN.
+    WifiSet { ssid: String, password: String },
+    /// `WIFI_STATUS`.
+    WifiStatus,
+    /// `WIFI_CLEAR`.
+    WifiClear,
     /// Escape hatch for the serial console.
     Raw(String),
 }
@@ -164,6 +175,9 @@ impl Command {
             Command::KeepBegin(count) => format!("KEEP_BEGIN:{count}"),
             Command::Keep(ids) => format!("KEEP:{}", ids.join(",")),
             Command::KeepEnd => "KEEP_END".into(),
+            Command::WifiSet { ssid, password } => format!("WIFI_SET:{ssid}\t{password}"),
+            Command::WifiStatus => "WIFI_STATUS".into(),
+            Command::WifiClear => "WIFI_CLEAR".into(),
             Command::Raw(line) => line.clone(),
         }
     }
@@ -216,8 +230,26 @@ pub enum DeviceEvent {
     Keep(String),
     /// Firmware log line (`[SYS]`, `[OK ]`, `[WRN]`, `[ERR]`, `DEBUG`).
     Log(String),
+    /// `WIFI_OK:<ip>:<port>` or `WIFI_OK:CLEARED`.
+    WifiOk(String),
+    /// `WIFI_ERR:<reason>`.
+    WifiErr(String),
+    /// `WIFI_STATE:...`.
+    WifiState(WifiState),
     /// Anything else.
     Unknown(String),
+}
+
+/// Parsed `WIFI_STATE` reply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WifiState {
+    Connected {
+        ip: String,
+        port: u16,
+        ssid: String,
+    },
+    Connecting,
+    Disconnected,
 }
 
 impl DeviceEvent {
@@ -380,6 +412,15 @@ pub fn parse_event(line: &str) -> Result<DeviceEvent, ParseError> {
     if line.starts_with("ACK_KEEP") || line.starts_with("ERR_KEEP") {
         return Ok(DeviceEvent::Keep(line.to_owned()));
     }
+    if let Some(rest) = line.strip_prefix("WIFI_OK:") {
+        return Ok(DeviceEvent::WifiOk(rest.to_owned()));
+    }
+    if let Some(rest) = line.strip_prefix("WIFI_ERR:") {
+        return Ok(DeviceEvent::WifiErr(rest.to_owned()));
+    }
+    if let Some(rest) = line.strip_prefix("WIFI_STATE:") {
+        return Ok(DeviceEvent::WifiState(parse_wifi_state(rest, line)?));
+    }
     if ["[SYS]", "[OK ]", "[WRN]", "[WARN]", "[ERR]", "DEBUG"]
         .iter()
         .any(|prefix| line.starts_with(prefix))
@@ -387,6 +428,83 @@ pub fn parse_event(line: &str) -> Result<DeviceEvent, ParseError> {
         return Ok(DeviceEvent::Log(line.to_owned()));
     }
     Ok(DeviceEvent::Unknown(line.to_owned()))
+}
+
+fn parse_wifi_state(rest: &str, line: &str) -> Result<WifiState, ParseError> {
+    if rest == "DISCONNECTED" {
+        return Ok(WifiState::Disconnected);
+    }
+    if rest == "CONNECTING" {
+        return Ok(WifiState::Connecting);
+    }
+    let Some(rest) = rest.strip_prefix("CONNECTED:") else {
+        return Err(ParseError::Malformed(line.to_owned()));
+    };
+    let mut parts = rest.splitn(3, ':');
+    let ip = parts.next().unwrap_or("").trim();
+    let port = parts
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse()
+        .map_err(|_| ParseError::Malformed(line.to_owned()))?;
+    let ssid = parts.next().unwrap_or("").to_owned();
+    if ip.is_empty() {
+        return Err(ParseError::Malformed(line.to_owned()));
+    }
+    Ok(WifiState::Connected {
+        ip: ip.to_owned(),
+        port,
+        ssid,
+    })
+}
+
+/// Splits `host:port` (IPv6 addresses stay unbracketed only when no port is given).
+pub fn parse_wifi_target(value: &str) -> Result<(String, u16), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Err("Wi-Fi target is empty".into());
+    }
+    if let Some(rest) = value.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| format!("invalid Wi-Fi target {value:?}"))?;
+        let port = if let Some(port) = tail.strip_prefix(':') {
+            port.parse()
+                .map_err(|_| format!("invalid Wi-Fi port in {value:?}"))?
+        } else if tail.is_empty() {
+            DEFAULT_WIFI_PORT
+        } else {
+            return Err(format!("invalid Wi-Fi target {value:?}"));
+        };
+        return Ok((host.to_owned(), port));
+    }
+    if let Some((host, port)) = value.rsplit_once(':') {
+        if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
+            let port: u16 = port
+                .parse()
+                .map_err(|_| format!("invalid Wi-Fi port in {value:?}"))?;
+            return Ok((host.to_owned(), port));
+        }
+    }
+    Ok((value.to_owned(), DEFAULT_WIFI_PORT))
+}
+
+/// Parses `WIFI_OK:<ip>:<port>`.
+pub fn parse_wifi_ok(rest: &str) -> Result<(String, u16), String> {
+    if rest == "CLEARED" {
+        return Err("credentials were cleared".into());
+    }
+    let (ip, port) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| format!("malformed WIFI_OK {rest:?}"))?;
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("malformed WIFI_OK port in {rest:?}"))?;
+    if ip.is_empty() {
+        return Err(format!("malformed WIFI_OK {rest:?}"));
+    }
+    Ok((ip.to_owned(), port))
 }
 
 fn parse_key(value: &str, line: &str) -> Result<u8, ParseError> {
@@ -468,6 +586,16 @@ mod tests {
             .encode(),
             "IMG_BIN:icon,10,0000abcd"
         );
+        assert_eq!(
+            Command::WifiSet {
+                ssid: "Studio".into(),
+                password: "secret".into()
+            }
+            .encode(),
+            "WIFI_SET:Studio\tsecret"
+        );
+        assert_eq!(Command::WifiStatus.encode(), "WIFI_STATUS");
+        assert_eq!(Command::WifiClear.encode(), "WIFI_CLEAR");
     }
 
     #[test]
@@ -506,6 +634,43 @@ mod tests {
         assert_eq!(caps.btn_size(), 85);
         assert!(caps.rle());
         assert!(!caps.native_usb());
+        assert_eq!(
+            parse_event("WIFI_OK:192.168.1.20:8765"),
+            Ok(DeviceEvent::WifiOk("192.168.1.20:8765".into()))
+        );
+        assert_eq!(
+            parse_event("WIFI_STATE:CONNECTED:192.168.1.20:8765:Studio"),
+            Ok(DeviceEvent::WifiState(WifiState::Connected {
+                ip: "192.168.1.20".into(),
+                port: 8765,
+                ssid: "Studio".into()
+            }))
+        );
+        assert_eq!(
+            parse_event("WIFI_STATE:DISCONNECTED"),
+            Ok(DeviceEvent::WifiState(WifiState::Disconnected))
+        );
+        assert_eq!(
+            parse_event("WIFI_ERR:timeout"),
+            Ok(DeviceEvent::WifiErr("timeout".into()))
+        );
+    }
+
+    #[test]
+    fn parses_wifi_targets_and_ok_replies() {
+        assert_eq!(
+            parse_wifi_target("wdeck.local:8765").unwrap(),
+            ("wdeck.local".into(), 8765)
+        );
+        assert_eq!(
+            parse_wifi_target("192.168.0.9").unwrap(),
+            ("192.168.0.9".into(), DEFAULT_WIFI_PORT)
+        );
+        assert_eq!(
+            parse_wifi_ok("10.0.0.4:8765").unwrap(),
+            ("10.0.0.4".into(), 8765)
+        );
+        assert!(parse_wifi_target("").is_err());
     }
 
     #[test]
@@ -515,5 +680,10 @@ mod tests {
         assert_eq!(lines, vec!["PONG_WDECK_DIY", "CAPS:proto=2"]);
         let lines = buf.push(b":1\n");
         assert_eq!(lines, vec!["TOUCH:1"]);
+        let mut wifi = LineBuf::default();
+        let lines = wifi.push(b"WIFI_STATE:CONNECTED:10.0.0.8:8765:Lab\nTOUCH");
+        assert_eq!(lines, vec!["WIFI_STATE:CONNECTED:10.0.0.8:8765:Lab"]);
+        let lines = wifi.push(b":2\n");
+        assert_eq!(lines, vec!["TOUCH:2"]);
     }
 }
