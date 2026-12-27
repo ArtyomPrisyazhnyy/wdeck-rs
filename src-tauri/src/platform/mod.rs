@@ -51,6 +51,9 @@ pub struct NowPlaying {
     pub title: String,
     pub artist: String,
     pub artwork: Vec<u8>,
+    /// Playback state from the OS session. The Play tile stamp ignores this so
+    /// pause/resume does not redraw the deck; backends still record it.
+    #[allow(dead_code)]
     pub playing: bool,
 }
 
